@@ -44,7 +44,7 @@ import { SIDEBAR_WIDTH, SidebarResizeHandle } from './SidebarResizeHandle'
 import { ModeToggle } from '../common/ModeToggle'
 import { PlanLabel } from '../settings/organisation/PlanLabel'
 import { FaCodeMerge, FaListUl, FaRobot } from 'react-icons/fa6'
-import { userHasGlobalAccess, userHasPermission } from '@/utils/access/permissions'
+import { userHasGlobalAccess, userHasPermission, userIsAdmin } from '@/utils/access/permissions'
 import { sortApps } from '@/utils/app'
 import { ACCESS_PAGES, getIntegrationPages } from '@/utils/navigation'
 import {
@@ -1131,7 +1131,10 @@ const Sidebar = () => {
       href: `/${team}/integrations`,
       icon: <FaProjectDiagram />,
       active: section === `integrations`,
-      sublinks: getIntegrationPages(userCanReadLogStreams).map(({ name, link }) => ({
+      sublinks: getIntegrationPages(
+        userCanReadLogStreams,
+        userIsAdmin(activeOrganisation?.role?.name ?? '')
+      ).map(({ name, link }) => ({
         name,
         href: link ? `/${team}/integrations/${link}` : `/${team}/integrations`,
         active: section === 'integrations' && (page ?? '') === link,

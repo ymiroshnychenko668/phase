@@ -6,7 +6,7 @@ import clsx from 'clsx'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { organisationContext } from '@/contexts/organisationContext'
-import { userHasGlobalAccess, userHasPermission } from '@/utils/access/permissions'
+import { userHasGlobalAccess, userHasPermission, userIsAdmin } from '@/utils/access/permissions'
 import { getIntegrationPages } from '@/utils/navigation'
 
 export default function AccessLayout(props: {
@@ -31,7 +31,11 @@ export default function AccessLayout(props: {
       userHasGlobalAccess(activeOrganisation.role?.permissions)
     : false
 
-  const tabs = useMemo(() => getIntegrationPages(userCanReadLogStreams), [userCanReadLogStreams])
+  const manageCarbon = userIsAdmin(activeOrganisation?.role?.name ?? '')
+  const tabs = useMemo(
+    () => getIntegrationPages(userCanReadLogStreams, manageCarbon),
+    [userCanReadLogStreams, manageCarbon]
+  )
 
   useEffect(() => {
     const activeTabIndex = () => {

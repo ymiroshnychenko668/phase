@@ -1129,6 +1129,41 @@ class Secret(models.Model):
             env.save()
 
 
+class CarbonRotation(models.Model):
+    """A single owner's delegation. Only the encrypted PAT goes in the environment."""
+
+    id = models.TextField(primary_key=True, default=uuid4, editable=False)
+    owner = models.ForeignKey(OrganisationMember, on_delete=models.CASCADE)
+    environment = models.ForeignKey(Environment, on_delete=models.CASCADE)
+    key = models.CharField(max_length=64)
+    origin = models.CharField(max_length=255)
+    grant_id = models.CharField(max_length=128, blank=True)
+    grant_digest = models.CharField(max_length=64, unique=True)
+    sealed_grant = models.TextField()
+    # Persist the nonce before contacting Carbon. Retry a lost response or
+    # rolled-back publication without ever issuing a second replacement.
+    sealed_nonce = models.TextField(blank=True)
+    current_id = models.CharField(max_length=128, blank=True)
+    previous_id = models.CharField(max_length=128, blank=True)
+    secret = models.OneToOneField(Secret, null=True, on_delete=models.SET_NULL)
+    published_digest = models.CharField(max_length=64, blank=True)
+    automatic = models.BooleanField(default=True)
+    revoking = models.BooleanField(default=False)
+    expires_at = models.DateTimeField(null=True)
+    grant_expires_at = models.DateTimeField(null=True)
+    last_issued_at = models.DateTimeField(null=True)
+    checked_at = models.DateTimeField(null=True)
+    next_check = models.DateTimeField(default=timezone.now, db_index=True)
+    error = models.CharField(max_length=32, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["environment", "key"], name="carbon_rotation_environment_key"
+            ),
+        ]
+
+
 class DynamicSecret(models.Model):
 
     PROVIDER_CHOICES = [("aws", "AWS")]
