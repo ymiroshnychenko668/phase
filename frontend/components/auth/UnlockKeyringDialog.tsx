@@ -46,6 +46,10 @@ export default function UnlockKeyringDialog(props: { organisation: OrganisationT
 
   const { data: session } = useSession()
   const { user } = useUser()
+  const gatewayLogin =
+    user?.authMethod === 'sso' &&
+    typeof document !== 'undefined' &&
+    document.documentElement.dataset.gatewaySso === 'true'
   const pathname = usePathname()
   const router = useRouter()
 
@@ -229,7 +233,9 @@ export default function UnlockKeyringDialog(props: { organisation: OrganisationT
       },
       error: {
         render() {
-          return 'Unlock failed! Please check your sudo password and try again.'
+          return gatewayLogin
+            ? 'Unlock failed. Check your Phase vault password and try again.'
+            : 'Unlock failed! Please check your sudo password and try again.'
         },
         autoClose: 2000,
       },
@@ -268,7 +274,11 @@ export default function UnlockKeyringDialog(props: { organisation: OrganisationT
                     <Dialog.Title as="div" className="flex w-full gap-2 items-center">
                       <FaLock className='text-neutral-500'/>
                       <h3 className="text-lg font-medium leading-6 text-black dark:text-white ">
-                        Enter your <code className="text-neutral-500">sudo</code> password
+                        {gatewayLogin ? (
+                          'Unlock your Phase vault'
+                        ) : (
+                          <>Enter your <code className="text-neutral-500">sudo</code> password</>
+                        )}
                       </h3>
                     </Dialog.Title>
                   )}
@@ -283,7 +293,9 @@ export default function UnlockKeyringDialog(props: { organisation: OrganisationT
                     <form onSubmit={handleFormSubmit}>
                       <div className="pt-2 pb-4">
                         <p className="text-neutral-500">
-                          This is required for data to be decrypted on this screen.
+                          {gatewayLogin
+                            ? 'You are signed in. Enter your existing Phase password to decrypt secrets on this device.'
+                            : 'This is required for data to be decrypted on this screen.'}
                         </p>
                       </div>
 
@@ -334,6 +346,7 @@ export default function UnlockKeyringDialog(props: { organisation: OrganisationT
                             <div className="flex justify-between w-full bg-zinc-100 dark:bg-zinc-800 ring-1 ring-inset ring-neutral-500/40 roudned-md focus-within:ring-1 focus-within:ring-inset focus-within:ring-emerald-500 rounded-md p-px">
                               <input
                                 id="password"
+                                aria-label={gatewayLogin ? 'Phase vault password' : 'Sudo password'}
                                 ref={inputRef}
                                 tabIndex={0}
                                 value={password}
@@ -378,7 +391,7 @@ export default function UnlockKeyringDialog(props: { organisation: OrganisationT
                               value={trustDevice}
                               onToggle={() => setTrustDevice(!trustDevice)}
                             />
-                            Remember password
+                            {gatewayLogin ? 'Trust this device' : 'Remember password'}
                           </div>
                         </div>
 
