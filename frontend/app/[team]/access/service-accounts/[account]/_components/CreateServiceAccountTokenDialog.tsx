@@ -1,4 +1,12 @@
-import { ServiceAccountType } from '@/apollo/graphql'
+import type {
+  CreateSaTokenMutation,
+  CreateSaTokenMutationVariables,
+  CreateServerSideSaTokenMutation,
+  CreateServerSideSaTokenMutationVariables,
+  DeleteServiceAccountTokenOpMutation,
+  ServiceAccountTokenType,
+  ServiceAccountType,
+} from '@/apollo/graphql'
 import { Button } from '@/components/common/Button'
 import GenericDialog from '@/components/common/GenericDialog'
 import {
@@ -7,11 +15,20 @@ import {
   humanReadableExpiry,
   tokenExpiryOptions,
 } from '@/utils/tokens'
-import { forwardRef, Fragment, useContext, useImperativeHandle, useRef, useState } from 'react'
-import { FaCheckCircle, FaCircle, FaExternalLinkSquareAlt, FaPlus } from 'react-icons/fa'
+import {
+  FormEvent,
+  forwardRef,
+  Fragment,
+  useContext,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react'
+import { FaCheckCircle, FaCircle, FaExternalLinkSquareAlt } from 'react-icons/fa'
 import { GetServiceAccountTokens } from '@/graphql/queries/service-accounts/getServiceAccountTokens.gql'
 import { CreateSAToken } from '@/graphql/mutations/service-accounts/createServiceAccountToken.gql'
 import { CreateServerSideSAToken } from '@/graphql/mutations/service-accounts/createServerSideServiceAccountToken.gql'
+import { DeleteServiceAccountTokenOp } from '@/graphql/mutations/service-accounts/deleteServiceAccountToken.gql'
 import { organisationContext } from '@/contexts/organisationContext'
 import {
   getUserKxPublicKey,
@@ -19,7 +36,7 @@ import {
   decryptAsymmetric,
   OrganisationKeyring,
 } from '@/utils/crypto'
-import { useMutation } from '@apollo/client'
+import { useApolloClient } from '@apollo/client'
 import { toast } from 'react-toastify'
 import { KeyringContext } from '@/contexts/keyringContext'
 import { generateSAToken } from '@/utils/crypto/service-accounts'
@@ -31,6 +48,15 @@ import { Tab, RadioGroup } from '@headlessui/react'
 import clsx from 'clsx'
 import Link from 'next/link'
 import { userHasPermission } from '@/utils/access/permissions'
+import {
+  isReadOnlyToken,
+  parseKeyNames,
+  ReadOnlyToken,
+  type ReadScopeDraft,
+  TokenAccessFields,
+} from './ReadOnlyToken'
+
+type CreatedToken = { readOnly: true; api: string } | { readOnly: false; cli: string; api: string }
 
 const CreateServiceAccountTokenDialog = forwardRef(
   (
@@ -58,18 +84,31 @@ const CreateServiceAccountTokenDialog = forwardRef(
     const [name, setName] = useState<string>('')
     const [expiry, setExpiry] = useState<ExpiryOptionT>(tokenExpiryOptions[0])
 
-    const [cliSAToken, setCliSAToken] = useState<string>('')
-    const [apiSAToken, setApiSAToken] = useState<string>('')
+    const [readDraft, setReadDraft] = useState<ReadScopeDraft | null>(null)
+    const readOnly = readDraft !== null
+    const [created, setCreated] = useState<CreatedToken>()
     const [createPending, setCreatePending] = useState(false)
+    const [creationError, setCreationError] = useState('')
+    const client = useApolloClient()
 
-    const [createToken] = useMutation(CreateSAToken)
-    const [createServerSideToken] = useMutation(CreateServerSideSAToken)
+    // Only the server's list includes eligible team grants and excludes ineligible direct grants.
+    const environments = new Map<string, string>()
+    for (const env of serviceAccount.readTokenEnvironments ?? []) {
+      if (env?.id) environments.set(env.id, `${env.appName} / ${env.name}`)
+    }
+    const { keys, error: keyError } = parseKeyNames(readDraft?.keyNames ?? '')
+    const secretReadScope =
+      readDraft && environments.has(readDraft.environmentId) && keys
+        ? { environmentId: readDraft.environmentId, keys }
+        : undefined
+    const canSubmit = !!name.trim() && (!readOnly || !!secretReadScope)
 
     const reset = () => {
       setName('')
       setExpiry(tokenExpiryOptions[0])
-      setCliSAToken('')
-      setApiSAToken('')
+      setReadDraft(null)
+      setCreated(undefined)
+      setCreationError('')
     }
 
     const closeModal = () => dialogRef.current?.closeModal()
@@ -81,106 +120,107 @@ const CreateServiceAccountTokenDialog = forwardRef(
       openModal,
     }))
 
-    const canUseClientSide = !!serviceAccountHandler && !!keyring
-    const canUseServerSide = serviceAccount.serverSideKeyManagementEnabled === true
+    const handleCreateNewSAToken = async (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault()
+      if (createPending || !organisation || !canSubmit) return
 
-    const handleCreateNewSAToken = async (event: { preventDefault: () => void }) => {
-      return new Promise<boolean>(async (resolve, reject) => {
-        event.preventDefault()
+      // A mutation result can contain a credential. Keep it out of Apollo's cache and hook state.
+      const options = {
+        fetchPolicy: 'no-cache' as const,
+        context: { sensitive: true },
+        refetchQueries: [
+          {
+            query: GetServiceAccountTokens,
+            variables: { orgId: organisation.id, id: serviceAccount.id },
+          },
+        ],
+      }
 
-        if (name.length === 0) {
-          toast.error('You must enter a name for the token')
-          reject()
+      setCreatePending(true)
+      setCreationError('')
+      try {
+        let token: Pick<ServiceAccountTokenType, 'id' | 'readOnly'> | null | undefined
+        let tokenString: string | null | undefined
+
+        if (serviceAccountHandler && keyring) {
+          const publicKey = await getUserKxPublicKey(keyring.publicKey)
+          const privateKey = await getUserKxPrivateKey(keyring.privateKey)
+          const serviceAccountKeys = JSON.parse(
+            await decryptAsymmetric(serviceAccountHandler.wrappedKeyring, privateKey, publicKey)
+          ) as OrganisationKeyring
+
+          const { pssService, mutationPayload } = await generateSAToken(
+            serviceAccount.id,
+            serviceAccountKeys,
+            name,
+            expiry.getExpiry(),
+            secretReadScope
+          )
+          const { data } = await client.mutate<
+            CreateSaTokenMutation,
+            CreateSaTokenMutationVariables
+          >({
+            ...options,
+            mutation: CreateSAToken,
+            variables: mutationPayload,
+          })
+          token = data?.createServiceAccountToken?.token
+          tokenString = readOnly ? `ServiceAccount ${mutationPayload.token}` : pssService
+        } else if (serviceAccount.serverSideKeyManagementEnabled === true) {
+          const { data } = await client.mutate<
+            CreateServerSideSaTokenMutation,
+            CreateServerSideSaTokenMutationVariables
+          >({
+            ...options,
+            mutation: CreateServerSideSAToken,
+            variables: {
+              serviceAccountId: serviceAccount.id,
+              name,
+              expiry: expiry.getExpiry(),
+              ...(secretReadScope && { secretReadScope }),
+            },
+          })
+          token = data?.createServerSideServiceAccountToken?.token
+          tokenString = data?.createServerSideServiceAccountToken?.tokenString
+        } else {
+          toast.error(
+            'You need to be a handler with an unlocked keyring or use a service account with server-side key management.'
+          )
           return
         }
 
-        setCreatePending(true)
-
-        try {
-          if (canUseClientSide) {
-            // Client-side token generation: user is a handler and has the keyring
-            const wrappedKeyring = serviceAccountHandler!.wrappedKeyring
-
-            const userKxKeys = {
-              publicKey: await getUserKxPublicKey(keyring!.publicKey),
-              privateKey: await getUserKxPrivateKey(keyring!.privateKey),
+        if (readOnly) {
+          if (!token?.id || token.readOnly !== true || !isReadOnlyToken(tokenString)) {
+            // Roll back only the token identified by this creation response. Never retry unscoped.
+            if (token?.id && userHasPermission(perms, 'ServiceAccountTokens', 'delete')) {
+              const { data } = await client.mutate<DeleteServiceAccountTokenOpMutation>({
+                ...options,
+                mutation: DeleteServiceAccountTokenOp,
+                variables: { id: token.id },
+              })
+              if (data?.deleteServiceAccountToken?.ok) {
+                setCreationError('Could not verify the read-only token. The new token was deleted.')
+                return
+              }
             }
-
-            const serviceAccountKeyringString = await decryptAsymmetric(
-              wrappedKeyring,
-              userKxKeys.privateKey,
-              userKxKeys.publicKey
-            )
-
-            const serviceAccountKeys = JSON.parse(
-              serviceAccountKeyringString
-            ) as OrganisationKeyring
-
-            const { pssService, mutationPayload } = await generateSAToken(
-              serviceAccount.id,
-              serviceAccountKeys,
-              name,
-              expiry.getExpiry()
-            )
-
-            await createToken({
-              variables: mutationPayload,
-              refetchQueries: [
-                {
-                  query: GetServiceAccountTokens,
-                  variables: {
-                    orgId: organisation!.id,
-                    id: serviceAccount.id,
-                  },
-                },
-              ],
-            })
-
-            setCliSAToken(pssService)
-            setApiSAToken(`ServiceAccount ${mutationPayload.token}`)
-          } else if (canUseServerSide) {
-            // Server-side token generation: SA has SSK enabled (e.g. team-owned SA)
-            const result = await createServerSideToken({
-              variables: {
-                serviceAccountId: serviceAccount.id,
-                name,
-                expiry: expiry.getExpiry(),
-              },
-              refetchQueries: [
-                {
-                  query: GetServiceAccountTokens,
-                  variables: {
-                    orgId: organisation!.id,
-                    id: serviceAccount.id,
-                  },
-                },
-              ],
-            })
-
-            const tokenString =
-              result.data.createServerSideServiceAccountToken.tokenString
-            const tokenValue = tokenString.split(':')[2]
-
-            setCliSAToken(tokenString)
-            setApiSAToken(`ServiceAccount ${tokenValue}`)
-          } else {
-            toast.error(
-              'Cannot create token: you are not a handler for this service account and server-side key management is not enabled.'
-            )
-            setCreatePending(false)
-            reject()
-            return
+            throw new Error()
           }
-
-          setCreatePending(false)
-          toast.success('Created new service account token!')
-          resolve(true)
-        } catch (error) {
-          setCreatePending(false)
-          toast.error('Failed to create token')
-          reject(error)
+          setCreated({ readOnly: true, api: tokenString })
+        } else {
+          const value = tokenString?.split(':')[2]
+          if (!token?.id || token.readOnly !== false || !tokenString || !value) throw new Error()
+          setCreated({ readOnly: false, cli: tokenString, api: `ServiceAccount ${value}` })
         }
-      })
+        toast.success('Created new service account token!')
+      } catch {
+        setCreationError(
+          readOnly
+            ? 'Read-only access could not be confirmed. Check the token list and delete any new token before retrying.'
+            : 'Failed to create token.'
+        )
+      } finally {
+        setCreatePending(false)
+      }
     }
 
     if (!userCanCreateTokens) return <></>
@@ -190,21 +230,26 @@ const CreateServiceAccountTokenDialog = forwardRef(
         title={`Create token for ${serviceAccount.name}`}
         ref={dialogRef}
         onClose={reset}
+        canClose={() => !createPending}
       >
         <div className="space-y-4 divide-y divide-neutral-500/40">
-          <div className="text-neutral-500 text-sm py-1">
-            Create a new token for this service account
-          </div>
-
-          {cliSAToken ? (
-            <div className="space-y-6">
-              <div className="flex items-center justify-between py-2">
-                <div className="space-y-1">
-                  <div className="font-semibold text-black dark:text-white text-xl">{name}</div>
-                  <div className="text-neutral-500 text-sm">{humanReadableExpiry(expiry)}</div>
-                </div>
+          {created ? (
+            <div className="space-y-1 py-2">
+              <div className="font-semibold text-black dark:text-white text-xl break-all">
+                {name}
               </div>
+              <div className="text-neutral-500 text-sm">{humanReadableExpiry(expiry)}</div>
+            </div>
+          ) : (
+            <div className="text-neutral-500 text-sm py-1">
+              Create a new token for this service account
+            </div>
+          )}
 
+          {created?.readOnly ? (
+            <ReadOnlyToken token={created.api} onClose={closeModal} />
+          ) : created ? (
+            <div className="space-y-6">
               <Alert variant="warning" size="sm">
                 Copy this token. You won&apos;t see it again!
               </Alert>
@@ -248,16 +293,10 @@ const CreateServiceAccountTokenDialog = forwardRef(
                           <span className="uppercase text-xs tracking-widest text-gray-500">
                             Service token
                           </span>
-                          <div className="flex gap-4 items-center">
-                            {cliSAToken && (
-                              <div className="">
-                                <CopyButton value={cliSAToken} />
-                              </div>
-                            )}
-                          </div>
+                          <CopyButton value={created.cli} />
                         </div>
                         <code className="text-xs break-all text-emerald-500 ph-no-capture">
-                          {cliSAToken}
+                          {created.cli}
                         </code>
                       </div>
                     </div>
@@ -285,16 +324,10 @@ const CreateServiceAccountTokenDialog = forwardRef(
                           <span className="uppercase text-xs tracking-widest text-gray-500">
                             API token
                           </span>
-                          <div className="flex gap-4 items-center">
-                            {apiSAToken && (
-                              <div className="">
-                                <CopyButton value={apiSAToken} />
-                              </div>
-                            )}
-                          </div>
+                          <CopyButton value={created.api} />
                         </div>
                         <code className="text-xs break-all text-emerald-500 ph-no-capture">
-                          {apiSAToken}
+                          {created.api}
                         </code>
                       </div>
 
@@ -314,7 +347,7 @@ const CreateServiceAccountTokenDialog = forwardRef(
                         <div className="ph-no-capture">
                           <CliCommand
                             prefix="curl"
-                            command={`--request GET --url '${getApiHost()}/v1/secrets/?app_id=\${appId}&env=development' --header 'Authorization: Bearer ${apiSAToken}'`}
+                            command={`--request GET --url '${getApiHost()}/v1/secrets/?app_id=\${appId}&env=development' --header 'Authorization: Bearer ${created.api}'`}
                           />
                         </div>
                       </div>
@@ -324,49 +357,81 @@ const CreateServiceAccountTokenDialog = forwardRef(
               </Tab.Group>
             </div>
           ) : (
-            <form className="space-y-6 pt-4" onSubmit={handleCreateNewSAToken}>
-              <div className="w-full">
-                <label className="block text-neutral-500 text-xs mb-2" htmlFor="name">
-                  Token name
-                </label>
-                <input required id="name" value={name} onChange={(e) => setName(e.target.value)} />
-              </div>
+            <form className="pt-4" onSubmit={handleCreateNewSAToken}>
+              <fieldset className="space-y-4" disabled={createPending}>
+                <div className="w-full">
+                  <label className="block text-neutral-500 text-xs mb-2" htmlFor="name">
+                    Token name
+                  </label>
+                  <input
+                    required
+                    className="w-full"
+                    id="name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                </div>
 
-              <div>
-                <RadioGroup value={expiry} by={compareExpiryOptions} onChange={setExpiry}>
-                  <RadioGroup.Label as={Fragment}>
-                    <label className="block text-neutral-500 text-xs mb-2">Expiry</label>
-                  </RadioGroup.Label>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {tokenExpiryOptions.map((option) => (
-                      <RadioGroup.Option key={option.name} value={option} as={Fragment}>
-                        {({ checked }) => (
-                          <div>
-                            <Button type="button" variant={checked ? 'primary' : 'secondary'}>
-                              {checked ? (
-                                <FaCheckCircle className="text-emerald-500" />
-                              ) : (
-                                <FaCircle />
-                              )}
-                              <span>{option.name}</span>
-                            </Button>
-                          </div>
-                        )}
-                      </RadioGroup.Option>
-                    ))}
+                <TokenAccessFields
+                  draft={readDraft}
+                  environments={environments}
+                  keyError={keyError}
+                  onChange={setReadDraft}
+                />
+
+                <div>
+                  <RadioGroup
+                    disabled={createPending}
+                    value={expiry}
+                    by={compareExpiryOptions}
+                    onChange={setExpiry}
+                  >
+                    <RadioGroup.Label as={Fragment}>
+                      <label className="block text-neutral-500 text-xs mb-2">Expiry</label>
+                    </RadioGroup.Label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {tokenExpiryOptions.map((option) => (
+                        <RadioGroup.Option key={option.name} value={option} as={Fragment}>
+                          {({ checked }) => (
+                            <div>
+                              <Button type="button" variant={checked ? 'primary' : 'secondary'}>
+                                {checked ? (
+                                  <FaCheckCircle className="text-emerald-500" />
+                                ) : (
+                                  <FaCircle />
+                                )}
+                                <span>{option.name}</span>
+                              </Button>
+                            </div>
+                          )}
+                        </RadioGroup.Option>
+                      ))}
+                    </div>
+                  </RadioGroup>
+                  <span className="text-xs text-neutral-500">{humanReadableExpiry(expiry)}</span>
+                </div>
+
+                {creationError && (
+                  <div role="alert">
+                    <Alert variant="danger" size="sm">
+                      {creationError}
+                    </Alert>
                   </div>
-                </RadioGroup>
-                <span className="text-xs text-neutral-500">{humanReadableExpiry(expiry)}</span>
-              </div>
-
-              <div className="flex items-center justify-between gap-4">
-                <Button variant="secondary" type="button" onClick={closeModal}>
-                  Cancel
-                </Button>
-                <Button variant="primary" type="submit" isLoading={createPending}>
-                  Create
-                </Button>
-              </div>
+                )}
+                <div className="flex items-center justify-between gap-4">
+                  <Button variant="secondary" type="button" onClick={closeModal}>
+                    Cancel
+                  </Button>
+                  <Button
+                    variant="primary"
+                    type="submit"
+                    isLoading={createPending}
+                    disabled={!canSubmit}
+                  >
+                    {readOnly ? 'Create read-only token' : 'Create'}
+                  </Button>
+                </div>
+              </fieldset>
             </form>
           )}
         </div>

@@ -58,7 +58,8 @@ if (typeof window !== 'undefined') {
 let signoutRedirect: string | null = null
 
 export const handleSignout = async (
-  redirectTo = typeof document !== 'undefined' && document.documentElement.dataset.gatewaySso === 'true'
+  redirectTo = typeof document !== 'undefined' &&
+  document.documentElement.dataset.gatewaySso === 'true'
     ? '/sso/logout'
     : '/login'
 ) => {
@@ -149,11 +150,9 @@ const csrfRetryLink = new ApolloLink(
 )
 
 const errorLink = onError(({ graphQLErrors, networkError, operation }) => {
+  // Token issuance errors can echo input values. The dialog supplies a safe message.
+  const { sensitive, suppressGlobalErrorToast } = operation.getContext()
   if (graphQLErrors) {
-    // Operations whose components own their error toasts (account page
-    // mutations) opt out of the global toast to avoid double-toasting.
-    const { suppressGlobalErrorToast } = operation.getContext()
-
     for (let err of graphQLErrors) {
       const code = err.extensions?.code
 
@@ -171,7 +170,7 @@ const errorLink = onError(({ graphQLErrors, networkError, operation }) => {
         // loop if we're already at the lobby.
         if (window.location.pathname !== '/') {
           window.location.href = '/'
-        } else {
+        } else if (!sensitive) {
           toast.error(err.message)
         }
         return
@@ -181,7 +180,7 @@ const errorLink = onError(({ graphQLErrors, networkError, operation }) => {
         // The org is locked; its lobby card shows the deletion date and restore.
         if (window.location.pathname !== '/') {
           window.location.href = '/'
-        } else {
+        } else if (!sensitive) {
           toast.error(err.message)
         }
         return
@@ -204,6 +203,7 @@ const errorLink = onError(({ graphQLErrors, networkError, operation }) => {
       }
 
       // Default error handling (toast)
+      if (sensitive) continue
       if (!suppressGlobalErrorToast) toast.error(err.message)
       console.log(
         `[GraphQL error]: Code: ${code},  Message: ${err.message}, Location: ${err.locations}, Path: ${err.path}`
@@ -212,7 +212,7 @@ const errorLink = onError(({ graphQLErrors, networkError, operation }) => {
   }
 
   if (networkError) {
-    console.log(`[Network error]: ${networkError}`)
+    if (!sensitive) console.log(`[Network error]: ${networkError}`)
     const publicPaths = ['/login', '/signup', '/lockbox']
     const isPublicPage = publicPaths.some((p) => window.location.pathname.startsWith(p))
     if (networkError.message.includes('403') && !isPublicPage) handleSignout('/login')

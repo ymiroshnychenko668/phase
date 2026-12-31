@@ -30,7 +30,15 @@ jest.mock(
   () => ({ CreateServerSideSAToken: {} }),
   { virtual: true }
 )
-jest.mock('@apollo/client', () => ({ useMutation: () => [jest.fn(), { loading: false }] }))
+jest.mock(
+  '@/graphql/mutations/service-accounts/deleteServiceAccountToken.gql',
+  () => ({ DeleteServiceAccountTokenOp: {} }),
+  { virtual: true }
+)
+jest.mock('@apollo/client', () => ({
+  useMutation: () => [jest.fn(), { loading: false }],
+  useApolloClient: () => ({ mutate: jest.fn() }),
+}))
 jest.mock('react-toastify', () => ({ toast: { error: jest.fn(), success: jest.fn() } }))
 jest.mock('next/link', () => ({
   __esModule: true,

@@ -1,4 +1,4 @@
-from api.auth import PhaseTokenAuthentication, SecretsAPIAuthentication
+from api.auth import PublicSecretsAPIAuthentication, SecretsAPIAuthentication
 from api.models import (
     DynamicSecret,
     DynamicSecretLease,
@@ -30,6 +30,7 @@ from api.views.agents.app_secrets import (
     refuse_agent_config_of_a_secret,
 )
 from api.utils.secret_read_log import log_secret_read
+from api.utils.secret_reader import read_root_secret, touch_secret_reader
 
 from api.utils.crypto import encrypt_asymmetric, validate_encrypted_string
 from api.utils.rest import (
@@ -769,7 +770,7 @@ class E2EESecretsView(_SecretLogMixin, AgentSecretsMixin, APIView):
 
 
 class PublicSecretsView(_SecretLogMixin, APIView):
-    authentication_classes = [PhaseTokenAuthentication]
+    authentication_classes = [PublicSecretsAPIAuthentication]
     permission_classes = [IsAuthenticated, IsIPAllowed]
     throttle_classes = [PlanBasedRateThrottle]
     renderer_classes = [
@@ -830,6 +831,14 @@ class PublicSecretsView(_SecretLogMixin, APIView):
 
     def get(self, request, *args, **kwargs):
         env = request.auth["environment"]
+
+        if "reader_key" in request.auth:
+            token = request.auth["service_account_token"]
+            secrets, data = read_root_secret(token, request.auth["reader_key"])
+            with transaction.atomic():
+                touch_secret_reader(token)
+                self._log_read(request, secrets, *get_resolver_request_meta(request))
+            return Response(data, headers={"Cache-Control": "private, no-store"})
 
         # Check if SSE is enabled for this environment
         if not env.app.sse_enabled:

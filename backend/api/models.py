@@ -1,5 +1,7 @@
 from django.contrib.postgres.functions import RandomUUID
 from django.db import models, transaction
+from django.db.models.constants import OnConflict
+from django.db.models.functions import Coalesce
 from django.contrib.auth.models import (
     AbstractBaseUser,
     BaseUserManager,
@@ -928,6 +930,10 @@ class Device(models.Model):
         ]
 
 
+class ServiceAccountTokenConflict(ValueError):
+    """An attempted service token insert reused a reserved credential."""
+
+
 class ServiceAccountToken(models.Model):
     id = models.TextField(default=uuid4, primary_key=True, editable=False)
     service_account = models.ForeignKey(ServiceAccount, on_delete=models.CASCADE)
@@ -935,6 +941,13 @@ class ServiceAccountToken(models.Model):
     identity_key = models.CharField(max_length=256)
     token = models.CharField(max_length=64)
     wrapped_key_share = models.CharField(max_length=406)
+    # A read token can never bootstrap a CLI keyring. Deleting its environment
+    # leaves the digest in place so it cannot become a regular token.
+    read_digest = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    read_environment = models.ForeignKey(
+        Environment, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    read_key_digests = models.JSONField(null=True, blank=True)
     # Set only when the token is made from an approved CLI login that asked to
     # be pinned. RESTRICT: deleting a device must never quietly unpin a token.
     device = models.ForeignKey(
@@ -970,6 +983,43 @@ class ServiceAccountToken(models.Model):
     # entirely. This direct field makes "Last used" accurate across both.
     last_used_at = models.DateTimeField(blank=True, null=True)
 
+    class Meta:
+        constraints = (
+            models.CheckConstraint(
+                name="sa_token_read_scope_isolated",
+                condition=models.Q(
+                    read_digest__isnull=True,
+                    read_environment__isnull=True,
+                    read_key_digests__isnull=True,
+                )
+                | models.Q(
+                    read_digest__isnull=False,
+                    read_digest__regex=r"^[0-9a-f]{64}$",
+                    read_key_digests__isnull=False,
+                    token="",
+                    identity_key="",
+                    wrapped_key_share="",
+                    offline_access=False,
+                    device__isnull=True,
+                ),
+            ),
+            # One namespace, even across concurrent issuers, revocation and
+            # older backends. PostgreSQL hashes the ASCII hex text as bytes.
+            models.UniqueConstraint(
+                Coalesce(
+                    "read_digest",
+                    models.Func(
+                        "token",
+                        template="encode(sha256(%(expressions)s::bytea), 'hex')",
+                        output_field=models.CharField(),
+                    ),
+                ),
+                condition=models.Q(read_digest__isnull=False)
+                | models.Q(token__regex=r"^[0-9a-fA-F]{64}$"),
+                name="unique_sa_token_bearer_digest",
+            ),
+        )
+
     def clean(self):
         # Ensure only one of created_by or created_by_service_account is set
         # Service accounts can create tokens for themselves and others.
@@ -987,9 +1037,25 @@ class ServiceAccountToken(models.Model):
                 "Only one of created_by or created_by_service_account may be set"
             )
 
+    def _do_insert(self, manager, using, fields, returning_fields, raw):
+        # A uniqueness error would put the INSERT (including the bearer) in
+        # PostgreSQL's logs. All issuers need the same atomic conflict check.
+        rows = manager._insert(
+            [self],
+            fields=fields,
+            returning_fields=returning_fields or [self._meta.pk],
+            using=using,
+            raw=raw,
+            on_conflict=OnConflict.IGNORE,
+        )
+        if not rows or rows[0] is None:
+            raise ServiceAccountTokenConflict("Invalid service account token material")
+        return rows
+
     def save(self, *args, **kwargs):
         self.clean()
-        super().save(*args, **kwargs)
+        with transaction.atomic(using=kwargs.get("using")):
+            super().save(*args, **kwargs)
 
     def get_creator_account(self):
         return self.created_by or self.created_by_service_account

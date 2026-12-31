@@ -1,14 +1,24 @@
+import hashlib
+import json
+import re
+from datetime import datetime, timezone as dt_timezone
+
 import graphene
+from django.conf import settings
 from django.db import transaction
-from graphql import GraphQLError
+from django.utils import timezone
+from graphql import GraphQLError, Undefined
+from nacl.exceptions import CryptoError
 from api.models import (
     App,
     Organisation,
     OrganisationMember,
     Role,
+    ServerEnvironmentKey,
     ServiceAccount,
     ServiceAccountHandler,
     ServiceAccountToken,
+    ServiceAccountTokenConflict,
     Team,
     TeamAppEnvironment,
     TeamMembership,
@@ -16,6 +26,7 @@ from api.models import (
 )
 from api.utils.keys import provision_team_environment_keys
 from api.utils.crypto import ed25519_pk_to_kx, verify_ed25519_signature
+from api.utils.secrets import compute_key_digest
 from api.utils.service_accounts import (
     unwrap_server_managed_sa_keyring,
     unwrap_server_wrapped,
@@ -32,9 +43,11 @@ from api.utils.access.permissions import (
 from api.utils.audit_logging import log_audit_event, get_actor_info_from_graphql
 from api.utils.rest import get_resolver_request_meta
 from backend.graphene.mutations.webauth import create_token, session_for_pin
-from backend.graphene.types import ServiceAccountTokenType, ServiceAccountType
-from datetime import datetime, timezone as dt_timezone
-from django.conf import settings
+from backend.graphene.types import (
+    ServiceAccountTokenType,
+    ServiceAccountType,
+    read_token_environments,
+)
 
 
 class ServiceAccountHandlerInput(graphene.InputObjectType):
@@ -553,6 +566,7 @@ def _audit_sa_token_created(info, service_account, token):
             "service_account_id": str(service_account.id),
             "device_id": str(token.device_id) if token.device_id else None,
             "offline_access": token.offline_access,
+            "read_only": token.read_digest is not None,
         },
         new_values={
             "name": token.name,
@@ -562,6 +576,130 @@ def _audit_sa_token_created(info, service_account, token):
         ip_address=ip_address,
         user_agent=user_agent,
     )
+
+
+class SecretReadScopeInput(graphene.InputObjectType):
+    environment_id = graphene.ID(required=True)
+    keys = graphene.List(graphene.NonNull(graphene.String), required=True)
+
+
+def _token_context(info, service_account_id, secret_read_scope):
+    user = info.context.user
+    service_account = ServiceAccount.objects.get(id=service_account_id, deleted_at=None)
+    org_member = OrganisationMember.objects.get(
+        user=user, organisation=service_account.organisation, deleted_at=None
+    )
+    _check_sa_permission(user, service_account, "create", "ServiceAccountTokens")
+    _check_sa_token_ceiling(user, service_account)
+
+    # Only omission requests a full token. An explicit null must fail closed.
+    if secret_read_scope is None:
+        raise GraphQLError("Secret read scope cannot be null")
+    return service_account, org_member, (
+        None if secret_read_scope is Undefined else secret_read_scope
+    )
+
+
+def _read_token_fields(service_account, token, scope):
+    """A read grant is always for static secrets at / in one live SSE environment."""
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise GraphQLError("Invalid service account token material")
+
+    keys = scope.keys
+    if (
+        not 1 <= len(keys) <= 64
+        or any(not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", key) for key in keys)
+        or len(set(keys)) != len(keys)
+    ):
+        raise GraphQLError("Provide 1–64 distinct valid secret names")
+
+    if not scope.environment_id:
+        raise GraphQLError("Secret read scope is unavailable")
+    env = next(
+        read_token_environments(service_account, environment_id=scope.environment_id),
+        None,
+    )
+    if env is None:
+        raise GraphQLError("Secret read scope is unavailable")
+
+    try:
+        digests = [compute_key_digest(key, env.id) for key in keys]
+    except (
+        ServerEnvironmentKey.DoesNotExist,
+        ServerEnvironmentKey.MultipleObjectsReturned,
+        CryptoError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+    ):
+        raise GraphQLError("Secret read scope is unavailable") from None
+
+    return {
+        "read_digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
+        "read_environment": env,
+        "read_key_digests": digests,
+        "token": "",
+        "identity_key": "",
+        "wrapped_key_share": "",
+        "offline_access": False,
+    }
+
+
+def _issue_sa_token(
+    info,
+    service_account,
+    org_member,
+    *,
+    name,
+    expiry,
+    pin_session_id,
+    pin_link_key,
+    offline_access,
+    secret_read_scope,
+    token,
+    identity_key,
+    wrapped_key_share,
+):
+    if secret_read_scope is not None:
+        if pin_session_id is not None or pin_link_key is not None or offline_access:
+            raise GraphQLError(
+                "Read-only tokens cannot use device pinning or offline access"
+            )
+        pin_session = None
+        fields = _read_token_fields(service_account, token, secret_read_scope)
+    else:
+        pin_session = session_for_pin(pin_session_id, pin_link_key)
+        fields = {
+            "token": token,
+            "identity_key": identity_key,
+            "wrapped_key_share": wrapped_key_share,
+            "offline_access": offline_access is not False,
+        }
+
+    expires_at = None
+    if expiry is not None:
+        try:
+            expires_at = datetime.fromtimestamp(expiry / 1000, tz=dt_timezone.utc)
+        except (ValueError, OverflowError, OSError, TypeError):
+            raise GraphQLError("Invalid token expiry") from None
+        if secret_read_scope is not None and expires_at <= timezone.now():
+            raise GraphQLError("Read-only token expiry must be in the future")
+    try:
+        issued = create_token(
+            ServiceAccountToken,
+            pin_session,
+            service_account.organisation,
+            org_member,
+            service_account=service_account,
+            name=name,
+            created_by=org_member,
+            expires_at=expires_at,
+            **fields,
+        )
+    except ServiceAccountTokenConflict as error:
+        raise GraphQLError(str(error)) from None
+    _audit_sa_token_created(info, service_account, issued)
+    return issued
 
 
 class CreateServiceAccountTokenMutation(graphene.Mutation):
@@ -580,6 +718,7 @@ class CreateServiceAccountTokenMutation(graphene.Mutation):
         # False keeps the CLI from storing this token's key share on disk, so
         # PHASE_OFFLINE does not work with it. Left out, offline use stays on.
         offline_access = graphene.Boolean(required=False)
+        secret_read_scope = SecretReadScopeInput(required=False)
 
     token = graphene.Field(ServiceAccountTokenType)
 
@@ -593,25 +732,36 @@ class CreateServiceAccountTokenMutation(graphene.Mutation):
         identity_key,
         token,
         wrapped_key_share,
-        expiry,
         signature,
+        expiry=None,
         pin_session_id=None,
         pin_link_key=None,
         offline_access=None,
+        secret_read_scope=Undefined,
     ):
-        user = info.context.user
-        service_account = ServiceAccount.objects.get(
-            id=service_account_id, deleted_at=None
+        service_account, org_member, secret_read_scope = _token_context(
+            info, service_account_id, secret_read_scope
         )
-        org_member = OrganisationMember.objects.get(
-            user=user, organisation=service_account.organisation, deleted_at=None
-        )
-
-        _check_sa_permission(user, service_account, "create", "ServiceAccountTokens")
-        _check_sa_token_ceiling(user, service_account)
 
         # Proves the caller holds the SA keyring; one generic error so probes learn nothing
-        message = f"{token}:{identity_key}:{wrapped_key_share}".encode("utf-8")
+        if secret_read_scope is None:
+            message = f"{token}:{identity_key}:{wrapped_key_share}".encode("utf-8")
+        else:
+            # Match the browser's JSON.stringify. The signature binds the mode,
+            # exact grant and lifetime before the bearer has ever been stored.
+            message = json.dumps(
+                [
+                    "phase:secret-read:v1",
+                    token,
+                    identity_key,
+                    wrapped_key_share,
+                    secret_read_scope.environment_id,
+                    secret_read_scope.keys,
+                    expiry,
+                ],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
         try:
             identity_key_matches = identity_key == ed25519_pk_to_kx(
                 service_account.identity_key
@@ -624,30 +774,20 @@ class CreateServiceAccountTokenMutation(graphene.Mutation):
         ):
             raise GraphQLError("Invalid service account token material")
 
-        # Raises when a pin was asked for and cannot be made: no token then.
-        pin_session = session_for_pin(pin_session_id, pin_link_key)
-
-        if expiry is not None:
-            expires_at = datetime.fromtimestamp(expiry / 1000, tz=dt_timezone.utc)
-        else:
-            expires_at = None
-
-        token = create_token(
-            ServiceAccountToken,
-            pin_session,
-            service_account.organisation,
+        token = _issue_sa_token(
+            info,
+            service_account,
             org_member,
-            service_account=service_account,
             name=name,
+            expiry=expiry,
+            pin_session_id=pin_session_id,
+            pin_link_key=pin_link_key,
+            offline_access=offline_access,
+            secret_read_scope=secret_read_scope,
             identity_key=identity_key,
             token=token,
             wrapped_key_share=wrapped_key_share,
-            created_by=org_member,
-            expires_at=expires_at,
-            offline_access=offline_access is not False,
         )
-
-        _audit_sa_token_created(info, service_account, token)
 
         return CreateServiceAccountTokenMutation(token=token)
 
@@ -716,6 +856,7 @@ class CreateServerSideServiceAccountTokenMutation(graphene.Mutation):
         # False keeps the CLI from storing this token's key share on disk, so
         # PHASE_OFFLINE does not work with it. Left out, offline use stays on.
         offline_access = graphene.Boolean(required=False)
+        secret_read_scope = SecretReadScopeInput(required=False)
 
     token_string = graphene.String()
     token = graphene.Field(ServiceAccountTokenType)
@@ -731,6 +872,7 @@ class CreateServerSideServiceAccountTokenMutation(graphene.Mutation):
         pin_session_id=None,
         pin_link_key=None,
         offline_access=None,
+        secret_read_scope=Undefined,
     ):
         from api.utils.crypto import (
             split_secret_hex,
@@ -739,16 +881,9 @@ class CreateServerSideServiceAccountTokenMutation(graphene.Mutation):
             ed25519_to_kx,
         )
 
-        user = info.context.user
-        service_account = ServiceAccount.objects.get(
-            id=service_account_id, deleted_at=None
+        service_account, org_member, secret_read_scope = _token_context(
+            info, service_account_id, secret_read_scope
         )
-        org_member = OrganisationMember.objects.get(
-            user=user, organisation=service_account.organisation, deleted_at=None
-        )
-
-        _check_sa_permission(user, service_account, "create", "ServiceAccountTokens")
-        _check_sa_token_ceiling(user, service_account)
 
         if not service_account.server_wrapped_keyring:
             raise GraphQLError(
@@ -762,40 +897,32 @@ class CreateServerSideServiceAccountTokenMutation(graphene.Mutation):
             )
         except ValueError as e:
             raise GraphQLError(str(e))
-        kx_pub, kx_priv = ed25519_to_kx(keyring["publicKey"], keyring["privateKey"])
-
-        # Raises when a pin was asked for and cannot be made: no token then.
-        pin_session = session_for_pin(pin_session_id, pin_link_key)
-
-        # Generate token material
-        wrap_key = random_hex(32)
         token_value = random_hex(32)
-        share_a, share_b = split_secret_hex(kx_priv)
-        wrapped_share_b = wrap_share_hex(share_b, wrap_key)
-
-        if expiry is not None:
-            expires_at = datetime.fromtimestamp(expiry / 1000, tz=dt_timezone.utc)
+        if secret_read_scope is not None:
+            # Never split or return the service account's private key for reads.
+            full_token = f"ServiceAccount {token_value}"
+            kx_pub = wrapped_share_b = ""
         else:
-            expires_at = None
+            kx_pub, kx_priv = ed25519_to_kx(keyring["publicKey"], keyring["privateKey"])
+            wrap_key = random_hex(32)
+            share_a, share_b = split_secret_hex(kx_priv)
+            wrapped_share_b = wrap_share_hex(share_b, wrap_key)
+            full_token = f"pss_service:v2:{token_value}:{kx_pub}:{share_a}:{wrap_key}"
 
-        token = create_token(
-            ServiceAccountToken,
-            pin_session,
-            service_account.organisation,
+        token = _issue_sa_token(
+            info,
+            service_account,
             org_member,
-            service_account=service_account,
             name=name,
+            expiry=expiry,
+            pin_session_id=pin_session_id,
+            pin_link_key=pin_link_key,
+            offline_access=offline_access,
+            secret_read_scope=secret_read_scope,
             identity_key=kx_pub,
             token=token_value,
             wrapped_key_share=wrapped_share_b,
-            created_by=org_member,
-            expires_at=expires_at,
-            offline_access=offline_access is not False,
         )
-
-        full_token = f"pss_service:v2:{token_value}:{kx_pub}:{share_a}:{wrap_key}"
-
-        _audit_sa_token_created(info, service_account, token)
 
         return CreateServerSideServiceAccountTokenMutation(
             token_string=full_token,

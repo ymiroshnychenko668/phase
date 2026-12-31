@@ -9,6 +9,7 @@ from api.utils.rest import (
     get_token_type,
 )
 from api.utils.device_proof import require_device_proof
+from api.utils.secret_reader import authorize_secret_reader, find_secret_reader
 from api.models import AgentToken, DynamicSecret, Environment, Secret, ServiceAccountToken
 from api.utils.agent_runtime import AGENT_ACTIVITY_RESOLUTION
 from api.utils.access.permissions import (
@@ -99,6 +100,16 @@ class PhaseTokenAuthentication(authentication.BaseAuthentication):
         if token_type not in self.token_types:
             raise exceptions.AuthenticationFailed("Invalid token")
 
+        # Only ServiceAccount shares a bearer namespace with readers. Check
+        # the digest first, including revoked grants, with no legacy fallback.
+        if token_type == "ServiceAccount":
+            _, value = _parse_auth_token(auth_token)
+            reader = find_secret_reader(value)
+            if reader is not None:
+                if auth_token != f"Bearer ServiceAccount {value}":
+                    raise exceptions.AuthenticationFailed("Invalid token")
+                return self._authenticate_secret_reader(request, reader)
+
         auth = {
             "token": auth_token,
             "auth_type": token_type,
@@ -114,7 +125,11 @@ class PhaseTokenAuthentication(authentication.BaseAuthentication):
             return self._authenticate_agent(request, auth_token, auth)
 
         live_token = get_live_token(auth_token)
-        if live_token is None:
+        if live_token is None or (
+            token_type == "ServiceAccount"
+            and isinstance(live_token, ServiceAccountToken)
+            and live_token.read_digest is not None
+        ):
             raise exceptions.AuthenticationFailed("Token expired or deleted")
 
         # A token pinned to a device works only with a fresh proof signed by
@@ -396,6 +411,9 @@ class PhaseTokenAuthentication(authentication.BaseAuthentication):
 
         return (user, auth)
 
+    def _authenticate_secret_reader(self, request, reader):
+        raise exceptions.AuthenticationFailed("Invalid token")
+
     def _authenticate_agent(self, request, auth_token, auth):
         agent_token = get_agent_token(auth_token)
         if agent_token is None:
@@ -463,6 +481,24 @@ class AgentAPIAuthentication(PhaseTokenAuthentication):
     """Authentication accepted only by /v1/agents/** runtime endpoints."""
 
     token_types = ("User", "Agent")
+
+
+class PublicSecretsAPIAuthentication(PhaseTokenAuthentication):
+    """Only the public SSE endpoint accepts a scoped secret reader."""
+
+    def _authenticate_secret_reader(self, request, reader):
+        if request.method != "GET":
+            raise exceptions.AuthenticationFailed("Invalid token")
+        key = authorize_secret_reader(request, reader)
+        return ServiceAccountUser(reader.service_account), {
+            "auth_type": "ServiceAccount",
+            "org_member": None,
+            "service_account": reader.service_account,
+            "service_account_token": reader,
+            "environment": reader.read_environment,
+            "app": reader.read_environment.app,
+            "reader_key": key,
+        }
 
 
 class SecretsAPIAuthentication(PhaseTokenAuthentication):

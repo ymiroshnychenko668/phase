@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 
 from django.core.exceptions import ObjectDoesNotExist
@@ -127,6 +128,35 @@ def _caller_can_manage_sa_tokens(request, sa):
     first. Deleting a token only needs that access and the delete permission.
     """
     return not _access_beyond_caller(request, sa)
+
+
+def _token_request_error(request):
+    """Both REST creation paths mint tokens with the account's full access."""
+    data = request.data
+    if not isinstance(data, Mapping):
+        return Response(
+            {"error": "Request body must be an object."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    # DRF keeps form and query keys like secretReadScope[keys][] and
+    # secret_read_scope.keys intact. Reject the field even when null or false.
+    scope_fields = {"secretReadScope", "secret_read_scope", "readOnly", "read_only"}
+    if any(
+        key.partition("[")[0].partition(".")[0] in scope_fields
+        for params in (data, request.query_params)
+        for key in params
+    ):
+        return Response(
+            {
+                "error": (
+                    "This REST endpoint only issues tokens with the service "
+                    "account's full access. Create read-only tokens in the Phase console."
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return None
 
 
 def _mint_sa_token(sa, name, expires_at, created_by, created_by_sa):
@@ -458,6 +488,10 @@ class PublicServiceAccountsView(APIView):
         org = self._get_org(request)
 
         # --- Validate input ---
+        error = _token_request_error(request)
+        if error is not None:
+            return error
+
         name, err = validate_text_field(request.data.get("name"), "name", max_length=64)
         if err:
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
@@ -1275,6 +1309,10 @@ class PublicServiceAccountTokensView(APIView):
                 },
                 status=status.HTTP_403_FORBIDDEN,
             )
+
+        error = _token_request_error(request)
+        if error is not None:
+            return error
 
         if not sa.server_wrapped_keyring:
             return Response(

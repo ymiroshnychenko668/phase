@@ -3,6 +3,7 @@
 Secrets management for teams and AI agents.
 
 This self-hosted fork rotates [Carbon](CARBON.md) and [GitLab](GITLAB.md) access tokens and [OpenAI](OPENAI.md) project API keys.
+Use [read-only service tokens](READ_ONLY_SERVICE_TOKENS.md) to give a client access to specific secrets in one environment.
 
 ---
 

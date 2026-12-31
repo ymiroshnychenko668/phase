@@ -48,9 +48,10 @@ describe('CSRF request handling', () => {
 
   const graphqlCalls = () => fetchMock.mock.calls.filter(([url]) => url.endsWith('/graphql/'))
   const tokenCalls = () => fetchMock.mock.calls.filter(([url]) => url.endsWith('/auth/csrf/'))
-  const mutate = () => {
+  const mutate = (context = {}) => {
     const { gql } = require('@apollo/client')
     return clientModule.graphQlClient.mutate({
+      context,
       mutation: gql`
         mutation CsrfSmoke {
           __typename
@@ -58,6 +59,22 @@ describe('CSRF request handling', () => {
       `,
     })
   }
+
+  test.each(['graphql', 'network'])(
+    'keeps sensitive %s errors out of logs and toasts',
+    async (kind) => {
+      const { toast } = require('react-toastify')
+      const message = 'mock credential echoed in a failure'
+      await clientModule.getCsrfToken()
+      if (kind === 'graphql')
+        fetchMock.mockResolvedValueOnce(jsonResponse({ errors: [{ message }] }))
+      else fetchMock.mockRejectedValueOnce(new Error(message))
+
+      await expect(mutate({ sensitive: true })).rejects.toThrow(message)
+      expect(console.log).not.toHaveBeenCalled()
+      expect(toast.error).not.toHaveBeenCalled()
+    }
+  )
 
   test('eagerly fetches and shares the initial token request with browser cookies', async () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)

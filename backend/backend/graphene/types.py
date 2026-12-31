@@ -51,6 +51,7 @@ from api.models import (
     SecretEvent,
     SecretFolder,
     SecretTag,
+    ServerEnvironmentKey,
     ServiceAccount,
     ServiceAccountHandler,
     ServiceAccountToken,
@@ -423,6 +424,7 @@ class ServiceAccountTokenType(DjangoObjectType):
 
     last_used = graphene.DateTime()
     device = graphene.Field(DeviceType)
+    read_only = graphene.Boolean(required=True)
 
     class Meta:
         model = ServiceAccountToken
@@ -439,6 +441,9 @@ class ServiceAccountTokenType(DjangoObjectType):
             "last_used_at",
             "device",
         )
+
+    def resolve_read_only(self, info):
+        return self.read_digest is not None
 
     def resolve_device(self, info):
         if self.device_id is None:
@@ -1511,12 +1516,69 @@ class DeletedEnvironmentType(ObjectType):
         return resource_deletion.can_restore(self)
 
 
+class SecretReadEnvironment(ObjectType):
+    id = graphene.ID(required=True)
+    name = graphene.String(required=True)
+    app_name = graphene.String(required=True)
+
+
+def read_token_environments(service_account, *, environment_id=None):
+    """The same live SSE grants for the picker and for a single issuance."""
+    if service_account.deleted_at is not None or (
+        service_account.role_id
+        and service_account.role.organisation_id != service_account.organisation_id
+    ):
+        return
+
+    # Environment.objects excludes pending deletion of the environment or app.
+    # The active SA key can come from a team, even without direct app membership.
+    environments = Environment.objects.filter(
+        is_deleted=False,
+        app__is_deleted=False,
+        app__sse_enabled=True,
+        app__organisation_id=service_account.organisation_id,
+        app__organisation__deleted_at__isnull=True,
+        environmentkey__service_account=service_account,
+        environmentkey__service_account__organisation_id=service_account.organisation_id,
+        environmentkey__service_account__deleted_at__isnull=True,
+        environmentkey__deleted_at__isnull=True,
+        id__in=ServerEnvironmentKey.objects.filter(deleted_at=None).values(
+            "environment_id"
+        ),
+    )
+    if environment_id is not None:
+        environments = environments.filter(id=environment_id)
+
+    # Use the app's effective direct and team roles once per distinct app.
+    readable = {}
+    for env in (
+        environments.select_related("app")
+        .only("id", "name", "app__id", "app__name")
+        .order_by("app__name", "app_id", "index", "name", "id")
+    ):
+        if env.app_id not in readable:
+            readable[env.app_id] = user_has_permission(
+                service_account,
+                "read",
+                "Secrets",
+                service_account.organisation,
+                is_app_resource=True,
+                is_service_account=True,
+                app=env.app,
+            )
+        if readable[env.app_id]:
+            yield env
+
+
 class ServiceAccountType(DjangoObjectType):
 
     server_side_key_management_enabled = graphene.Boolean()
     handlers = graphene.List(ServiceAccountHandlerType)
     tokens = graphene.List(ServiceAccountTokenType)
     app_memberships = graphene.List(graphene.NonNull(AppMembershipType))
+    read_token_environments = graphene.List(
+        graphene.NonNull(SecretReadEnvironment), required=True
+    )
     network_policies = graphene.List(graphene.NonNull(lambda: NetworkAccessPolicyType))
     identities = graphene.List(graphene.NonNull(lambda: IdentityType))
     team = graphene.Field(lambda: TeamType)
@@ -1583,6 +1645,23 @@ class ServiceAccountType(DjangoObjectType):
         return ServiceAccountToken.objects.filter(
             service_account=self, deleted_at=None
         ).select_related("device")
+
+    def resolve_read_token_environments(self, info):
+        from api.utils.access.permissions import (
+            _check_sa_permission,
+            _check_sa_token_ceiling,
+        )
+
+        user = info.context.user
+        try:
+            _check_sa_permission(user, self, "create", "ServiceAccountTokens")
+            _check_sa_token_ceiling(user, self)
+        except GraphQLError:
+            return []
+        return [
+            SecretReadEnvironment(id=env.id, name=env.name, app_name=env.app.name)
+            for env in read_token_environments(self)
+        ]
 
     def resolve_app_memberships(self, info):
         # Fetch all apps that this service account is related to

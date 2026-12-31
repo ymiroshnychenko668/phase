@@ -59,12 +59,14 @@ export const ServiceAccountTokens = ({
       </div>
 
       <CreateServiceAccountTokenDialog
+        key={account.id}
         serviceAccount={account}
         ref={tokenDialogRef}
         effectivePermissions={effectivePermissions}
       />
 
-      {tokens?.length! > 0 &&
+      {userCanCreateTokens &&
+        tokens?.length! > 0 &&
         (createBlocked ? (
           <div className="pt-4">
             <Alert variant="warning" icon={true} size="sm">
@@ -103,6 +105,11 @@ export const ServiceAccountTokens = ({
                       <span className="font-medium text-sm text-zinc-900 dark:text-zinc-100 truncate">
                         {token!.name}
                       </span>
+                      {token.readOnly && (
+                        <span className="shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-2xs font-medium text-emerald-700 dark:text-emerald-400">
+                          Read-only API
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 text-xs text-neutral-500">
                       <span className="text-neutral-500 text-xs flex items-center">Token ID:</span>
@@ -189,7 +196,7 @@ export const ServiceAccountTokens = ({
               <EmptyState
                 title="No tokens created"
                 subtitle={
-                  createBlocked
+                  createBlocked || !userCanCreateTokens
                     ? 'This Service Account does not have any tokens.'
                     : 'This Service Account does not have any tokens. Create a new token to access secrets from Apps associated with this Service Account.'
                 }
@@ -204,11 +211,11 @@ export const ServiceAccountTokens = ({
                     This Service Account has {accessBeyond} beyond your own, so you can&apos;t
                     create tokens for it.
                   </Alert>
-                ) : (
+                ) : userCanCreateTokens ? (
                   <Button variant="primary" onClick={openTokenDialog}>
                     <FaPlus /> Create token
                   </Button>
-                )}
+                ) : null}
               </EmptyState>
             </div>
           )}

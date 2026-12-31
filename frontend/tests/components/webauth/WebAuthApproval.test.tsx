@@ -624,17 +624,22 @@ describe('the CLI login approval form', () => {
     test.each([
       [30, 'Dec 31st, 1:54 PM'],
       [31, 'Jan 1st, 2027, 1:54 PM'],
-    ] as const)('defaults to 24 hours on December %i with no CLI or browser choice', async (day, label) => {
-      const clock = jest.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, day, 13, 54).getTime())
-      try {
-        await mount()
-        expect(byId<HTMLSelectElement>('webauth-expiry')!.value).toBe(String(DAY))
-        expect(text()).not.toContain('Your saved choice on this browser.')
-        expect(text()).toContain(`Expires ${label}`)
-      } finally {
-        clock.mockRestore()
+    ] as const)(
+      'defaults to 24 hours on December %i with no CLI or browser choice',
+      async (day, label) => {
+        const clock = jest
+          .spyOn(Date, 'now')
+          .mockReturnValue(new Date(2026, 11, day, 13, 54).getTime())
+        try {
+          await mount()
+          expect(byId<HTMLSelectElement>('webauth-expiry')!.value).toBe(String(DAY))
+          expect(text()).not.toContain('Your saved choice on this browser.')
+          expect(text()).toContain(`Expires ${label}`)
+        } finally {
+          clock.mockRestore()
+        }
       }
-    })
+    )
 
     test('the six choices, in order', async () => {
       await mount()
@@ -1493,6 +1498,7 @@ describe('the CLI login approval form', () => {
       expect(mutations.CreateSAToken).toHaveBeenCalledTimes(1)
       expect(mutations.CreateServerSideSAToken).not.toHaveBeenCalled()
       const { variables } = mutations.CreateSAToken.mock.calls[0][0]
+      expect(variables).not.toHaveProperty('secretReadScope')
       expect(variables).toMatchObject({
         serviceAccountId: 'sa-1',
         name: 'nimish@Nimishs-MacBook-Pro',
@@ -1518,6 +1524,7 @@ describe('the CLI login approval form', () => {
 
       expect(mutations.CreateSAToken).not.toHaveBeenCalled()
       const { variables } = mutations.CreateServerSideSAToken.mock.calls[0][0]
+      expect(variables).not.toHaveProperty('secretReadScope')
       expect(variables).toMatchObject({
         serviceAccountId: 'sa-2',
         name: 'nimish@Nimishs-MacBook-Pro',

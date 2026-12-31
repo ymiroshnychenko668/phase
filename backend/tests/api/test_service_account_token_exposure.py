@@ -35,6 +35,7 @@ def test_service_account_token_graphql_type_exposes_metadata_only():
         "last_used_at",
         "last_used",
         "device",
+        "read_only",
     }
 
 

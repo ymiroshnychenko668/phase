@@ -366,6 +366,7 @@ type ServiceAccountType {
   handlers: [ServiceAccountHandlerType]
   tokens: [ServiceAccountTokenType]
   appMemberships: [AppMembershipType!]
+  readTokenEnvironments: [SecretReadEnvironment!]!
   networkPolicies: [NetworkAccessPolicyType!]
   identities: [IdentityType!]
   accessBeyondCaller: [String!]
@@ -445,6 +446,7 @@ type ServiceAccountTokenType {
   expiresAt: DateTime
   lastUsedAt: DateTime
   lastUsed: DateTime
+  readOnly: Boolean!
 }
 
 """
@@ -462,6 +464,12 @@ type DeviceType {
   keyKind: String!
   createdAt: DateTime
   fingerprint: String!
+}
+
+type SecretReadEnvironment {
+  id: ID!
+  name: String!
+  appName: String!
 }
 
 type NetworkAccessPolicyType {
@@ -2417,7 +2425,7 @@ type Mutation {
   updateServiceAccountHandlers(handlers: [ServiceAccountHandlerInput], organisationId: ID): UpdateServiceAccountHandlersMutation
   updateServiceAccount(identityIds: [ID!], name: String, roleId: ID, serviceAccountId: ID): UpdateServiceAccountMutation
   deleteServiceAccount(serviceAccountId: ID): DeleteServiceAccountMutation
-  createServiceAccountToken(expiry: BigInt, identityKey: String!, name: String!, offlineAccess: Boolean, pinLinkKey: String, pinSessionId: ID, serviceAccountId: ID, signature: String!, token: String!, wrappedKeyShare: String!): CreateServiceAccountTokenMutation
+  createServiceAccountToken(expiry: BigInt, identityKey: String!, name: String!, offlineAccess: Boolean, pinLinkKey: String, pinSessionId: ID, secretReadScope: SecretReadScopeInput, serviceAccountId: ID, signature: String!, token: String!, wrappedKeyShare: String!): CreateServiceAccountTokenMutation
 
   """
   Create a service account token using server-side key management.
@@ -2426,7 +2434,7 @@ type Mutation {
   and returns the full token string. Requires SSK to be enabled on the SA.
   This allows team members who are not SA handlers to create tokens.
   """
-  createServerSideServiceAccountToken(expiry: BigInt, name: String!, offlineAccess: Boolean, pinLinkKey: String, pinSessionId: ID, serviceAccountId: ID!): CreateServerSideServiceAccountTokenMutation
+  createServerSideServiceAccountToken(expiry: BigInt, name: String!, offlineAccess: Boolean, pinLinkKey: String, pinSessionId: ID, secretReadScope: SecretReadScopeInput, serviceAccountId: ID!): CreateServerSideServiceAccountTokenMutation
   deleteServiceAccountToken(tokenId: ID): DeleteServiceAccountTokenMutation
   initEnvSync(appId: ID, envKeys: [EnvironmentKeyInput]): InitEnvSync
   deleteEnvSync(syncId: ID): DeleteSync
@@ -3152,6 +3160,11 @@ type DeleteServiceAccountMutation {
 
 type CreateServiceAccountTokenMutation {
   token: ServiceAccountTokenType
+}
+
+input SecretReadScopeInput {
+  environmentId: ID!
+  keys: [String!]!
 }
 
 """

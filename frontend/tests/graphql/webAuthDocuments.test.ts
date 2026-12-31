@@ -1,4 +1,5 @@
 import { readFileSync } from 'fs'
+import { buildSchema, graphqlSync } from 'graphql'
 import { join } from 'path'
 
 const read = (...path: string[]) => readFileSync(join(process.cwd(), 'graphql', ...path), 'utf8')
@@ -111,13 +112,13 @@ describe('pinning a new token to the device behind a request', () => {
     ])
     expect(
       selection(read('mutations', 'service-accounts', 'createServiceAccountToken.gql'), 'token')
-    ).toEqual(['id'])
+    ).toEqual(['id', 'readOnly'])
     expect(
       selection(
         read('mutations', 'service-accounts', 'createServerSideServiceAccountToken.gql'),
         'token'
       )
-    ).toEqual(['id'])
+    ).toEqual(['id', 'readOnly'])
   })
 
   test('minting an Agent token takes the pin but never offline access', () => {
@@ -164,4 +165,58 @@ describe('the token lists', () => {
       selection(read('queries', 'service-accounts', 'getServiceAccountTokens.gql'), 'device')
     ).toEqual(DEVICE_FIELDS)
   })
+
+  test('service account tokens expose the mode without credentials or secret names', () => {
+    const query = read('queries', 'service-accounts', 'getServiceAccountTokens.gql')
+    expect(query).toMatch(/^\s+readOnly$/m)
+    expect(query).not.toMatch(/\b(token|tokenString|secretReadScope|keys|wrappedKeyShare)\b/)
+  })
+})
+
+describe('service account token scope', () => {
+  const schema = buildSchema(readFileSync(join(process.cwd(), 'apollo/schema.graphql'), 'utf8'))
+
+  test('loads eligible token environments separately from direct app memberships', () => {
+    const query = read('queries', 'service-accounts', 'getServiceAccountDetail.gql')
+    expect(selection(query, 'readTokenEnvironments')).toEqual(['id', 'name', 'appName'])
+    expect(query).toMatch(/\bappMemberships\s*\{/)
+    expect(query).not.toMatch(/\b(secrets|dynamicSecrets)\b/)
+  })
+
+  test.each(['createServiceAccountToken', 'createServerSideServiceAccountToken'])(
+    '%s omits the argument for full access and forwards the exact scope for reads',
+    (field) => {
+      const source = read('mutations', 'service-accounts', `${field}.gql`)
+      const standard = { serviceAccountId: 'sa-1', name: 'test' }
+      const variables =
+        field === 'createServiceAccountToken'
+          ? {
+              ...standard,
+              token: 'test',
+              identityKey: 'test',
+              wrappedKeyShare: 'test',
+              signature: 'test',
+            }
+          : standard
+      const issue = jest.fn((args) => ({
+        token: { id: 'issued', readOnly: !!args.secretReadScope },
+      }))
+      const execute = (variableValues: object) =>
+        graphqlSync({
+          schema,
+          source,
+          variableValues: { ...variableValues },
+          rootValue: { [field]: issue },
+        })
+
+      // The API distinguishes an omitted argument from an explicit null.
+      expect(execute(variables).errors).toBeUndefined()
+      expect(issue.mock.calls[0][0]).not.toHaveProperty('secretReadScope')
+      const secretReadScope = { environmentId: 'env-1', keys: ['Z', 'A'] }
+      const result = execute({ ...variables, secretReadScope })
+      expect(result.errors).toBeUndefined()
+      expect(issue.mock.calls[1][0].secretReadScope).toEqual(secretReadScope)
+      expect(result.data?.[field]).toMatchObject({ token: { readOnly: true } })
+    }
+  )
 })
