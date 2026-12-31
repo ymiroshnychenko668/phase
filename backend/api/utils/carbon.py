@@ -1,4 +1,4 @@
-"""Carbon PAT delegation over one operator-configured, verified HTTPS connection."""
+"""Personal and service credentials over one operator-configured HTTPS connection."""
 
 import http.client
 import json
@@ -15,6 +15,10 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
 GRANT = re.compile(r"cvrot_[a-zA-Z0-9_-]{43}")
+SERVICE_GRANT = re.compile(r"cvsvc_[a-zA-Z0-9_-]{43}")
+SERVICE_KEY = re.compile(r"crbn_[a-zA-Z0-9_-]{43}")
+SERVICE_ID = r"csk-[a-f0-9]{64}-[0-9]{10}"
+LEVELS = ("View", "Create", "Edit", "Full")
 PAT = re.compile(r"cvpat_[a-zA-Z0-9_-]{43}")
 KEY = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
@@ -82,13 +86,13 @@ class State:
     previous: Generation | None
 
 
-def _decode(action, data):
+def _decode(action, data, service=False):
     if action == "revoke":
         if data.get("revoked") is not True:
             raise RotationError("invalid_reply")
         return None, None
     parent = data["grantId"]
-    if not re.fullmatch("pgr-" + UUID, parent):
+    if not re.fullmatch(SERVICE_ID if service else "pgr-" + UUID, parent):
         raise RotationError("invalid_reply")
     state = State(
         parent,
@@ -102,9 +106,48 @@ def _decode(action, data):
     token = None
     if action == "issue":
         token = data["token"]
-        if not PAT.fullmatch(token) or not state.current or not state.current.active:
+        if (
+            not (SERVICE_KEY if service else PAT).fullmatch(token)
+            or not state.current
+            or not state.current.active
+        ):
             raise RotationError("invalid_reply")
     return state, token
+
+
+def _options(data):
+    limit = data["maxRateLimit"]
+    rows = data["pages"]
+    if (
+        type(limit) is not int
+        or not 1 <= limit <= 1_000_000
+        or not isinstance(rows, list)
+    ):
+        raise RotationError("invalid_reply")
+    pages = []
+    seen = set()
+    for row in rows:
+        page, label, module, levels = (
+            row["page"],
+            row["label"],
+            row["module"],
+            row["levels"],
+        )
+        if (
+            not all(
+                isinstance(v, str) and v.isprintable() and 0 < len(v) <= 128
+                for v in (page, label, module)
+            )
+            or page in seen
+            or page.split(".")[0] in ("users", "settings", "workflows")
+            or not isinstance(levels, list)
+            or not levels
+            or tuple(levels) != LEVELS[: len(levels)]
+        ):
+            raise RotationError("invalid_reply")
+        pages.append({"page": page, "label": label, "module": module, "levels": levels})
+        seen.add(page)
+    return {"pages": pages, "maxRateLimit": limit}
 
 
 @sensitive_variables()
@@ -124,7 +167,7 @@ def _request(origin, path, bearer, action, fields):
             client.request(
                 "POST",
                 path,
-                json.dumps({"action": action, **fields}),
+                json.dumps({"action": action, **fields}, separators=(",", ":")),
                 {
                     "Authorization": "Bearer " + bearer,
                     "Content-Type": "application/json",
@@ -144,14 +187,15 @@ def _request(origin, path, bearer, action, fields):
                 raise RotationError("conflict")
             if response.status not in (200, 201):
                 raise RotationError("unavailable")
-            raw = response.read(8193)
+            limit = 131072 if action == "systemOptions" else 8192
+            raw = response.read(limit + 1)
         finally:
             client.close()
     except (OSError, http.client.HTTPException):
         raise RotationError("unavailable") from None
     try:
         data = json.loads(raw)
-        if len(raw) > 8192 or not isinstance(data, dict):
+        if len(raw) > limit or not isinstance(data, dict):
             raise RotationError("invalid_reply")
         if action == "companies":
             companies = data["companies"]
@@ -174,17 +218,20 @@ def _request(origin, path, bearer, action, fields):
                 seen.add(company_id)
                 result.append({"id": company_id, "name": name})
             return result
-        if action == "authorize":
-            if not re.fullmatch("pgr-" + UUID, data["grantId"]):
+        if action == "systemOptions":
+            return _options(data)
+        if action in ("authorize", "authorizeSystem"):
+            family = SERVICE_ID if action == "authorizeSystem" else "pgr-" + UUID
+            if not re.fullmatch(family, data["grantId"]):
                 raise RotationError("invalid_reply")
             return data["grantId"], _timestamp(data["grantExpiresAt"])
-        return _decode(action, data)
+        return _decode(action, data, bool(SERVICE_GRANT.fullmatch(bearer)))
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
         raise RotationError("invalid_reply") from None
 
 
 def carbon_call(origin, grant, action, **fields):
-    if not GRANT.fullmatch(grant) or action not in (
+    if not (GRANT.fullmatch(grant) or SERVICE_GRANT.fullmatch(grant)) or action not in (
         "issue",
         "status",
         "retire",
@@ -196,6 +243,9 @@ def carbon_call(origin, grant, action, **fields):
 
 @sensitive_variables()
 def enrollment_call(origin, token, action, **fields):
-    if action not in ("companies", "authorize") or not token:
+    if (
+        action not in ("companies", "authorize", "systemOptions", "authorizeSystem")
+        or not token
+    ):
         raise RotationError("configuration")
     return _request(origin, ENROLL, token, action, fields)

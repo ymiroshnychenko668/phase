@@ -7,6 +7,13 @@ import type { NextRequest } from 'next/server'
  * source of truth for authentication state.
  */
 export function proxy(request: NextRequest) {
+  // The personal portal uses a signed gateway access token and no vault session.
+  if (
+    request.nextUrl.pathname === '/personal-tokens' &&
+    process.env.ENABLE_GATEWAY_SSO === 'true'
+  ) {
+    return NextResponse.next()
+  }
   const sessionCookie = request.cookies.get('sessionid')
 
   if (!sessionCookie) {

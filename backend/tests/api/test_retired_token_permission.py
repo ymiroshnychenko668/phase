@@ -21,6 +21,7 @@ EXPECTED_VERSIONS = {
     "Manager": 4,
     "Developer": 3,
     "Service": 3,
+    "PAT only": 1,
 }
 
 def _owner_member():

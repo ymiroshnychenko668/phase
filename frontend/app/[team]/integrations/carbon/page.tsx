@@ -1,9 +1,11 @@
 'use client'
 
+import Link from 'next/link'
 import { type FormEvent, useContext, useEffect, useState } from 'react'
 import { getCsrfToken } from '@/apollo/client'
 import { useSessionFresh } from '@/components/account/useReauthState'
 import { Button } from '@/components/common/Button'
+import { CarbonTokens } from '@/components/integrations/CarbonTokens'
 import { organisationContext } from '@/contexts/organisationContext'
 import { buildReauthUrl } from '@/utils/accountErrors'
 
@@ -24,7 +26,12 @@ type Connection = {
   checkedAt: string | null
   error: string
 }
-type Overview = { direct: boolean; environments: Destination[]; connections: Connection[] }
+type Overview = {
+  system?: boolean
+  direct: boolean
+  environments: Destination[]
+  connections: Connection[]
+}
 
 const errors: Record<string, string> = {
   disabled: 'Carbon rotation is disabled on this Phase server.',
@@ -91,6 +98,7 @@ function Carbon({ org }: { org: string }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [adding, setAdding] = useState(false)
+  const [environmentMode, setEnvironmentMode] = useState(false)
   const [companies, setCompanies] = useState<Company[]>()
   const [attempt, setAttempt] = useState(0)
   const [confirmation, setConfirmation] = useState('')
@@ -136,7 +144,13 @@ function Carbon({ org }: { org: string }) {
 
   const showForm = adding || data?.connections.length === 0
   const needsLogin = error === 'reauth_required' || (data && !isFresh())
-  const discover = !!(data?.direct && data.environments.length && showForm && !needsLogin)
+  const discover = !!(
+    data?.direct &&
+    (!data.system || environmentMode) &&
+    data.environments.length &&
+    showForm &&
+    !needsLogin
+  )
 
   useEffect(() => {
     if (!discover) return
@@ -180,8 +194,42 @@ function Carbon({ org }: { org: string }) {
     }
   }
 
+  const navigation = data?.system && (
+    <nav aria-label="Carbon credentials" className="flex flex-wrap items-center gap-2">
+      <Button
+        aria-pressed={!environmentMode}
+        variant={environmentMode ? 'ghost' : 'primary'}
+        onClick={() => setEnvironmentMode(false)}
+      >
+        Service tokens
+      </Button>
+      <Link
+        prefetch={false}
+        className="rounded-full px-3 py-1 text-xs font-medium hover:underline"
+        href="/personal-tokens"
+      >
+        My personal tokens
+      </Link>
+      <Button
+        aria-pressed={environmentMode}
+        variant={environmentMode ? 'primary' : 'ghost'}
+        onClick={() => setEnvironmentMode(true)}
+      >
+        App environments
+      </Button>
+    </nav>
+  )
+  if (data?.system && !environmentMode)
+    return (
+      <section className="max-w-3xl space-y-5 pb-10 text-sm">
+        {navigation}
+        <CarbonTokens org={org} />
+      </section>
+    )
+
   return (
     <section className="max-w-3xl space-y-5 pb-10 text-sm">
+      {navigation}
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold">Carbon personal access tokens</h2>

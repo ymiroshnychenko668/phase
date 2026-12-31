@@ -14,6 +14,7 @@ from api.utils.access.roles import (
     DEVELOPER_ROLE_KEY,
     MANAGER_ROLE_KEY,
     OWNER_ROLE_KEY,
+    PAT_ROLE_KEY,
     SERVICE_ROLE_KEY,
     get_default_role_template,
 )
@@ -44,7 +45,8 @@ def resolve_roles(root, info, org_id):
         When(managed_key=MANAGER_ROLE_KEY, then=Value(3)),
         When(managed_key=DEVELOPER_ROLE_KEY, then=Value(4)),
         When(managed_key=SERVICE_ROLE_KEY, then=Value(5)),
-        default=Value(6),  # For custom roles
+        When(managed_key=PAT_ROLE_KEY, then=Value(6)),
+        default=Value(7),  # For custom roles
         output_field=IntegerField(),
     )
 

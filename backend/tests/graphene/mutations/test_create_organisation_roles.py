@@ -50,6 +50,7 @@ def test_new_organisation_creates_keyed_managed_roles(
             managed_key="developer",
         ),
         call(name="Service", organisation=org, is_default=True, managed_key="service"),
+        call(name="PAT only", organisation=org, is_default=True, managed_key="pat"),
     ]
     mock_role.objects.get.assert_called_once_with(
         organisation=org,

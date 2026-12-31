@@ -1,13 +1,16 @@
-"""Issue one Carbon PAT into one Phase environment. Jobs never carry credentials."""
+"""Rotate personal and service credentials. Jobs carry only a binding ID."""
 
 import hashlib
 import logging
+import os
 import secrets
 from datetime import timedelta
 
 from api.models import (
+    CarbonIdentity,
     CarbonRotation,
     Environment,
+    OrganisationMember,
     Secret,
     SecretEvent,
 )
@@ -17,10 +20,12 @@ from api.utils.access.permissions import (
     user_has_permission,
     user_is_admin,
 )
+from api.utils.access.roles import OWNER_ROLE_KEY, PAT_ROLE_KEY, role_has_managed_key
 from api.utils.audit_logging import log_secret_event
 from api.utils.carbon import (
     GRANT,
     KEY,
+    SERVICE_GRANT,
     RotationError,
     carbon_call,
     carbon_origin,
@@ -102,6 +107,64 @@ def eligible(member, env):
     )
 
 
+def private_eligible(member, scope):
+    """Recheck the current membership on reads, writes and in the worker."""
+    if (
+        os.getenv("ENABLE_GATEWAY_SSO") != "true"
+        or scope not in (CarbonRotation.PERSONAL, CarbonRotation.SYSTEM)
+        or not member.user.active
+        or member.deleted_at
+        or member.organisation.deleted_at
+        or member.organisation.require_sso
+        or not member.role_id
+        or member.role.organisation_id != member.organisation_id
+    ):
+        return False
+    if role_has_managed_key(member.role, OWNER_ROLE_KEY):
+        return str(member.user_id) == os.getenv("GATEWAY_LOCAL_USER_ID")
+    return (
+        scope == CarbonRotation.PERSONAL
+        and role_has_managed_key(member.role, PAT_ROLE_KEY)
+        and CarbonIdentity.objects.filter(member=member).exists()
+    )
+
+
+def private_manager(link, *, lock=False):
+    # Service integrations belong to the organisation across ownership transfers.
+    # Only the currently bound Owner can administer them.
+    members = OrganisationMember.objects.filter(deleted_at=None)
+    if lock:
+        members = members.select_for_update()
+    if link.scope == CarbonRotation.SYSTEM:
+        members = members.filter(
+            organisation_id=link.service_org_id,
+            user_id=os.getenv("GATEWAY_LOCAL_USER_ID"),
+            role__managed_key=OWNER_ROLE_KEY,
+            role__is_default=True,
+        )
+    else:
+        members = members.filter(pk=link.owner_id)
+    try:
+        member = members.get()
+    except (
+        OrganisationMember.DoesNotExist,
+        OrganisationMember.MultipleObjectsReturned,
+    ):
+        raise RotationError("access") from None
+    if not private_eligible(member, link.scope):
+        raise RotationError("access")
+    return member
+
+
+def _allowed(link, member_id=None):
+    if link.scope == CarbonRotation.ENVIRONMENT:
+        return (not member_id or str(member_id) == str(link.owner_id)) and eligible(
+            link.owner, link.environment
+        )
+    manager = private_manager(link)
+    return not member_id or str(member_id) == str(manager.pk)
+
+
 def _destination(env, key, link=None):
     """Never adopt a pre-existing key or replace a version edited outside this binding."""
     digest = compute_key_digest(key, env.pk)
@@ -143,15 +206,39 @@ def connect(member, env, key, grant, automatic):
     return _reserve(member, env, key, automatic, origin, grant, state=state)
 
 
-def _reserve(member, env, key, automatic, origin, grant, *, state=None, company=None):
+def _reserve(
+    member,
+    env,
+    key,
+    automatic,
+    origin,
+    grant,
+    *,
+    state=None,
+    company=None,
+    scope=CarbonRotation.ENVIRONMENT,
+    policy=None,
+):
     try:
         with transaction.atomic():
-            env = Environment.objects.select_for_update().get(pk=env.pk)
-            if not eligible(member, env):
-                raise RotationError("access")
-            _destination(env, key)
+            if scope == CarbonRotation.ENVIRONMENT:
+                env = Environment.objects.select_for_update().get(pk=env.pk)
+                if not eligible(member, env):
+                    raise RotationError("access")
+                _destination(env, key)
+            else:
+                member = OrganisationMember.objects.select_for_update().get(
+                    pk=member.pk
+                )
+                if env is not None or not private_eligible(member, scope):
+                    raise RotationError("access")
             return CarbonRotation.objects.create(
-                owner=member,
+                owner=None if scope == CarbonRotation.SYSTEM else member,
+                service_org_id=member.organisation_id
+                if scope == CarbonRotation.SYSTEM
+                else None,
+                scope=scope,
+                policy=policy or {},
                 environment=env,
                 origin=origin,
                 key=key,
@@ -169,43 +256,93 @@ def _reserve(member, env, key, automatic, origin, grant, *, state=None, company=
 
 
 @sensitive_variables()
-def authorize(member, env, key, automatic, company_id, days, token):
+def authorize(
+    member,
+    env,
+    key,
+    automatic,
+    company_id,
+    days,
+    token,
+    *,
+    scope=CarbonRotation.ENVIRONMENT,
+    policy=None,
+    companies=None,
+):
+    valid_name = (
+        KEY.fullmatch(key)
+        if scope == CarbonRotation.ENVIRONMENT
+        else key
+        and key == key.strip()
+        and key.isprintable()
+        and len(key.encode("utf-16-le")) <= 96
+    )
     if (
-        not KEY.fullmatch(key)
+        not valid_name
         or type(days) is not int
         or not 1 <= days <= 365
         or not 0 < len(company_id) <= 128
     ):
         raise RotationError("invalid")
     origin = carbon_origin()
-    if not origin or not eligible(member, env):
+    allowed = (
+        eligible(member, env)
+        if scope == CarbonRotation.ENVIRONMENT
+        else private_eligible(member, scope)
+    )
+    if not origin or not allowed:
         raise RotationError("access")
+    service = scope == CarbonRotation.SYSTEM
+    if service != bool(policy):
+        raise RotationError("invalid")
     # Names come only from Carbon. It checks the membership again at the write.
-    companies = enrollment_call(origin, token, "companies")
+    if companies is None:
+        companies = enrollment_call(origin, token, "companies")
     company = next((c["name"] for c in companies if c["id"] == company_id), None)
     if not company:
         raise RotationError("identity")
     # Commit the encrypted credential before Carbon receives its hash. If the reply
     # gets lost the worker can finish without saving or refreshing the SSO token.
-    grant = "cvrot_" + secrets.token_urlsafe(32)
-    link = _reserve(member, env, key, automatic, origin, grant, company=company)
+    grant = ("cvsvc_" if service else "cvrot_") + secrets.token_urlsafe(32)
+    link = _reserve(
+        member,
+        env,
+        key,
+        automatic,
+        origin,
+        grant,
+        company=company,
+        scope=scope,
+        policy=policy,
+    )
     try:
         with transaction.atomic():
             link = CarbonRotation.objects.select_for_update().get(pk=link.pk)
+            if not _allowed(link):
+                raise RotationError("access")
+            fields = (
+                {
+                    "nonce": _open(link.sealed_nonce),
+                    "rateLimit": policy["rateLimit"],
+                    "grants": policy["grants"],
+                }
+                if service
+                else {"preview": grant[-5:]}
+            )
             link.grant_id, link.grant_expires_at = enrollment_call(
                 origin,
                 token,
-                "authorize",
+                "authorizeSystem" if service else "authorize",
                 companyId=company_id,
                 expiresInDays=days,
-                name=f"Phase · {key[:55]} · {str(link.pk)[-12:]}",
+                name=f"Phase · {key[:48]} · {str(link.pk)[-12:]}",
                 grantHash=link.grant_digest,
-                preview=grant[-5:],
+                **fields,
             )
             link.save(update_fields=["grant_id", "grant_expires_at"])
     except RotationError as exc:
         pending = CarbonRotation.objects.filter(pk=link.pk, grant_id="")
-        if exc.code in ("invalid", "reauth_required", "identity", "conflict"):
+        if exc.code in ("invalid", "reauth_required", "identity", "conflict", "access"):
             pending.delete()
         else:
             pending.update(error=exc.code)
@@ -258,16 +395,16 @@ def _remove(link, env):
     link.delete()
 
 
-def _prepare(link_id, member_id, action, automatic):
+def _prepare(link_id, member_id, action, automatic, scope):
     """Commit intent before the external write, including during scheduled renewals."""
     with transaction.atomic():
         query = CarbonRotation.objects.select_for_update().filter(pk=link_id)
         if member_id:
-            query = query.filter(owner_id=member_id)
+            query = query.filter(scope=scope)
+            if scope != CarbonRotation.SYSTEM:
+                query = query.filter(owner_id=member_id)
         link = query.first()
-        if not link:
-            raise RotationError("access")
-        if not eligible(link.owner, link.environment):
+        if not link or not _allowed(link, member_id):
             raise RotationError("access")
         if action == "forget":
             if link.error != "denied":
@@ -302,14 +439,18 @@ def _run(link_id):
     if not link:
         return
     env = link.environment
-    if not eligible(link.owner, env):
+    if not _allowed(link):
         raise RotationError("access")
     grant = _open(link.sealed_grant)
+    kind = SERVICE_GRANT if link.scope == CarbonRotation.SYSTEM else GRANT
+    if not kind.fullmatch(grant) or _digest(grant) != link.grant_digest:
+        raise RotationError("storage")
     if link.revoking:
         carbon_call(link.origin, grant, "revoke")
         _remove(link, env)
         return
-    _destination(env, link.key, link)
+    if env is not None:
+        _destination(env, link.key, link)
     if link.sealed_nonce:
         state, token = carbon_call(
             link.origin,
@@ -330,10 +471,16 @@ def _run(link_id):
     if state.grant_id != link.grant_id:
         raise RotationError("conflict")
     if token:
-        env = Environment.objects.select_for_update().get(pk=env.pk)
-        if not eligible(link.owner, env):
-            raise RotationError("access")
-        _publish(link, env, token)
+        if env is not None:
+            env = Environment.objects.select_for_update().get(pk=env.pk)
+            if not eligible(link.owner, env):
+                raise RotationError("access")
+            _publish(link, env, token)
+        else:
+            private_manager(link, lock=True)
+            link.sealed_value = _seal(token)
+            link.last_issued_at = timezone.now()
+            link.sealed_nonce = ""
     elif (
         state.previous
         and state.current.active
@@ -369,8 +516,15 @@ def _run(link_id):
     link.save()
 
 
-def run_rotation(link_id, *, member_id=None, action="scheduled", automatic=None):
-    if not _prepare(link_id, member_id, action, automatic):
+def run_rotation(
+    link_id,
+    *,
+    member_id=None,
+    action="scheduled",
+    automatic=None,
+    scope=CarbonRotation.ENVIRONMENT,
+):
+    if not _prepare(link_id, member_id, action, automatic, scope):
         return
     try:
         _run(link_id)

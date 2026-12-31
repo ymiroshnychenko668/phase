@@ -3,6 +3,7 @@ ADMIN_ROLE_KEY = "admin"
 MANAGER_ROLE_KEY = "manager"
 DEVELOPER_ROLE_KEY = "developer"
 SERVICE_ROLE_KEY = "service"
+PAT_ROLE_KEY = "pat"
 
 MANAGED_ROLE_NAMES = {
     OWNER_ROLE_KEY: "Owner",
@@ -10,6 +11,7 @@ MANAGED_ROLE_NAMES = {
     MANAGER_ROLE_KEY: "Manager",
     DEVELOPER_ROLE_KEY: "Developer",
     SERVICE_ROLE_KEY: "Service",
+    PAT_ROLE_KEY: "PAT only",
 }
 
 MANAGED_ROLE_CHOICES = tuple(
@@ -41,6 +43,18 @@ def permission_key_for(resource, is_app_resource=False):
 
 
 default_roles = {
+    # Personal authorization is always checked against the signed-in subject.
+    # MemberPersonalAccessTokens would allow managing other members' credentials.
+    "PAT only": {
+        "meta": {
+            "version": 1,
+            "description": "Manage your own Carbon personal access tokens and their clients. No access to apps, service keys or other members' tokens.",
+        },
+        "permissions": {},
+        "app_permissions": {},
+        "agent_permissions": {resource: [] for resource in sorted(AGENT_PERMISSION_RESOURCES)},
+        "global_access": False,
+    },
     "Owner": {
         "meta": {
             "version": 4,

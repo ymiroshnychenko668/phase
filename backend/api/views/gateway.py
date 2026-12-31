@@ -18,13 +18,46 @@ from django.views.decorators.http import require_GET
 
 
 def verified_gateway_claims(token, *, access_audience=None):
+    return _claims(
+        token,
+        access_audience,
+        os.environ["GATEWAY_OIDC_SUBJECT"],
+        os.environ["GATEWAY_OIDC_GROUP"],
+    )
+
+
+def verified_personal_claims(token):
+    """Verify a Carbon employee for the PAT portal. Never use this to log in to Phase."""
+    audience = os.environ["CARBON_OIDC_AUDIENCE"]
+    if not audience or audience == os.environ["GATEWAY_OIDC_CLIENT"]:
+        raise ValueError
+    claims = _claims(token, audience, None, os.environ["CARBON_OIDC_GROUP"])
+    if (
+        not isinstance(claims["sub"], str)
+        or not claims["sub"]
+        or not isinstance(claims.get("sid"), str)
+        or not claims["sid"]
+        or type(claims["iat"]) is not int
+        or type(claims["exp"]) is not int
+        or not 0 < claims["exp"] - claims["iat"] <= 300
+        or type(claims.get("auth_time")) is not int
+        or not 0 < claims["auth_time"] <= claims["iat"]
+    ):
+        raise ValueError
+    return claims
+
+
+def _claims(token, access_audience, subject, group):
     # The gateway owns the code flow and nonce. Only the operator selects
     # the expected token type, audience and public keys.
     issuer = os.environ["GATEWAY_OIDC_ISSUER"]
     client = os.environ["GATEWAY_OIDC_CLIENT"]
-    subject = os.environ["GATEWAY_OIDC_SUBJECT"]
-    group = os.environ["GATEWAY_OIDC_GROUP"]
-    if not (issuer.startswith("https://") and client and subject and group):
+    if not (
+        issuer.startswith("https://")
+        and client
+        and group
+        and (subject is None or subject)
+    ):
         raise ValueError
     keys = jwt.PyJWKSet.from_json(Path(os.environ["GATEWAY_OIDC_JWKS"]).read_text())
     kid = jwt.get_unverified_header(token)["kid"]

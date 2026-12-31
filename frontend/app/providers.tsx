@@ -15,6 +15,7 @@ import { printConsoleBranding } from '@/utils/console'
 import { installPopStateGuard } from '@/utils/navigationGuard'
 import { Theme } from '@/utils/theme'
 import { useEffect } from 'react'
+import { usePathname } from 'next/navigation'
 
 // At load, ahead of the router's own back/forward listener, so a page can hold a step back
 installPopStateGuard()
@@ -26,6 +27,7 @@ export default function Providers({
   savedTheme: Theme | null
   children: React.ReactNode
 }) {
+  const pathname = usePathname()
   useEffect(() => {
     if (isCloudHosted()) {
       initializePostHog()
@@ -33,6 +35,11 @@ export default function Providers({
 
     printConsoleBranding()
   }, [])
+
+  // Avoid /auth/me, GraphQL and all keyring providers on the PAT-only route.
+  if (pathname === '/personal-tokens') {
+    return <ThemeProvider savedTheme={savedTheme}>{children}</ThemeProvider>
+  }
 
   return (
     <ThemeProvider savedTheme={savedTheme}>

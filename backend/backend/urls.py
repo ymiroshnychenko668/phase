@@ -57,6 +57,7 @@ from api.views.auth_password import (
 from api.views.auth_mfa import mfa_options, mfa_verify
 from api.views.gateway import gateway_login
 from api.views.carbon import carbon_rotations
+from api.views.carbon_private import private_tokens, read_token
 from api.views.gitlab_tokens import gitlab_rotations
 from api.views.openai_keys import openai_rotations
 from api.views.webauth import (
@@ -83,6 +84,9 @@ urlpatterns = [
     path("auth/gateway/", gateway_login),
     path("auth/carbon/", carbon_rotations),
     path("auth/carbon/connect/", carbon_rotations, {"enrollment": True}),
+    path("auth/carbon/personal/", private_tokens, {"scope": "personal"}),
+    path("auth/carbon/system/", private_tokens, {"scope": "system"}),
+    path("v1/carbon/token/", read_token),
     path("auth/gitlab/", gitlab_rotations),
     path("auth/openai/", openai_rotations),
     path("auth/csrf/", csrf_token),

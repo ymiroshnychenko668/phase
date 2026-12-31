@@ -1129,12 +1129,29 @@ class Secret(models.Model):
             env.save()
 
 
+class CarbonIdentity(models.Model):
+    """One verified issuer and subject, bound to one portal-only membership."""
+
+    member = models.OneToOneField(
+        OrganisationMember, primary_key=True, on_delete=models.CASCADE
+    )
+    subject_digest = models.CharField(max_length=64, unique=True)
+
+
 class CarbonRotation(models.Model):
-    """A single owner's delegation. Only the encrypted PAT goes in the environment."""
+    """Private credentials never have an environment or a shared Secret."""
+
+    ENVIRONMENT = "environment"
+    PERSONAL = "personal"
+    SYSTEM = "system"
 
     id = models.TextField(primary_key=True, default=uuid4, editable=False)
-    owner = models.ForeignKey(OrganisationMember, on_delete=models.CASCADE)
-    environment = models.ForeignKey(Environment, on_delete=models.CASCADE)
+    owner = models.ForeignKey(OrganisationMember, null=True, on_delete=models.CASCADE)
+    service_org = models.ForeignKey(Organisation, null=True, on_delete=models.CASCADE)
+    scope = models.CharField(max_length=16, default=ENVIRONMENT)
+    environment = models.ForeignKey(Environment, null=True, on_delete=models.CASCADE)
+    sealed_value = models.TextField(blank=True)
+    policy = models.JSONField(default=dict)
     key = models.CharField(max_length=64)
     origin = models.CharField(max_length=255)
     grant_id = models.CharField(max_length=128, blank=True)
@@ -1162,7 +1179,54 @@ class CarbonRotation(models.Model):
             models.UniqueConstraint(
                 fields=["environment", "key"], name="carbon_rotation_environment_key"
             ),
+            models.UniqueConstraint(
+                fields=["owner", "scope", "key"],
+                condition=models.Q(scope="personal"),
+                name="carbon_private_key",
+            ),
+            models.UniqueConstraint(
+                fields=["service_org", "key"],
+                condition=models.Q(scope="system"),
+                name="carbon_service_key",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        scope="environment", environment__isnull=False, sealed_value="",
+                        owner__isnull=False, service_org__isnull=True,
+                    )
+                    | models.Q(
+                        scope="personal", environment__isnull=True, secret__isnull=True,
+                        owner__isnull=False, service_org__isnull=True,
+                    )
+                    | models.Q(
+                        scope="system", environment__isnull=True, secret__isnull=True,
+                        owner__isnull=True, service_org__isnull=False,
+                    )
+                ),
+                name="carbon_storage_matches_scope",
+            ),
         ]
+
+
+class CarbonReader(models.Model):
+    """A revocable credential that can read one current value, across rotations."""
+
+    id = models.TextField(primary_key=True, default=uuid4, editable=False)
+    rotation = models.ForeignKey(
+        CarbonRotation, related_name="readers", on_delete=models.CASCADE
+    )
+    name = models.CharField(max_length=64)
+    digest = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_used_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = (
+            models.UniqueConstraint(
+                fields=["rotation", "name"], name="carbon_reader_name"
+            ),
+        )
 
 
 class GitLabRotation(models.Model):

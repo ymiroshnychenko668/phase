@@ -1,6 +1,7 @@
 from api.utils.access.roles import (
     ADMIN_ROLE_KEY,
     OWNER_ROLE_KEY,
+    PAT_ROLE_KEY,
     prune_retired_permissions,
     get_default_role_template,
     permission_key_for,
@@ -44,6 +45,9 @@ def user_can_access_app(user_id, app_id, include_deleted=False):
             user_id=user_id, organisation=app.organisation, deleted_at=None
         )
     except (App.DoesNotExist, OrganisationMember.DoesNotExist):
+        return False
+
+    if role_has_managed_key(org_member.role, PAT_ROLE_KEY):
         return False
 
     # Individual access
@@ -99,6 +103,8 @@ def user_can_access_environment(user_id, env_id, include_deleted=False):
         )
     except (Environment.DoesNotExist, OrganisationMember.DoesNotExist):
         return False
+    if role_has_managed_key(org_member.role, PAT_ROLE_KEY):
+        return False
     return EnvironmentKey.objects.filter(
         user_id=org_member, environment_id=env_id, deleted_at__isnull=True
     ).exists()
@@ -112,7 +118,7 @@ def member_environment_ids(user_id, organisation):
         user__organisation=organisation,
         user__deleted_at=None,
         deleted_at=None,
-    ).values("environment_id")
+    ).exclude(user__role__managed_key=PAT_ROLE_KEY).values("environment_id")
 
 
 def service_account_can_access_environment(account_id, env_id):
@@ -145,6 +151,8 @@ def user_is_team_member(user_id, team_id):
         user_id=user_id, organisation=team.organisation, deleted_at=None
     )
 
+    if role_has_managed_key(org_member.role, PAT_ROLE_KEY):
+        return False
     if role_has_global_access(org_member.role):
         return True
 
@@ -249,6 +257,9 @@ def user_has_permission(
                 user=account, organisation=organisation, deleted_at=None
             )
 
+        # A team override must not turn a personal-token role into app access.
+        if role_has_managed_key(org_member.role, PAT_ROLE_KEY):
+            return False
         # No app context → org role only.
         if app is None:
             return role_has_permission(

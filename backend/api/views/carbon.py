@@ -15,6 +15,7 @@ from api.tasks.carbon import (
 )
 from api.utils.access.middleware import IsIPAllowed
 from api.utils.access.permissions import user_is_admin
+from api.utils.access.roles import OWNER_ROLE_KEY, role_has_managed_key
 from api.utils.carbon import RotationError, carbon_origin, enrollment_call
 from api.utils.reauth import AUTH_FRESHNESS_MAX_AGE, REAUTH_ERROR, session_is_fresh
 from api.views.gateway import verified_gateway_claims
@@ -110,6 +111,12 @@ def _overview(member):
     return JsonResponse(
         {
             "direct": _direct(),
+            "system": bool(
+                _direct()
+                and os.getenv("CARBON_OIDC_GROUP")
+                and role_has_managed_key(member.role, OWNER_ROLE_KEY)
+                and str(member.user_id) == os.getenv("GATEWAY_LOCAL_USER_ID")
+            ),
             "environments": choices,
             "connections": [
                 {
