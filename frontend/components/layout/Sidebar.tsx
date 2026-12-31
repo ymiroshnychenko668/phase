@@ -46,7 +46,8 @@ import { PlanLabel } from '../settings/organisation/PlanLabel'
 import { FaCodeMerge, FaListUl, FaRobot } from 'react-icons/fa6'
 import { userHasGlobalAccess, userHasPermission, userIsAdmin } from '@/utils/access/permissions'
 import { sortApps } from '@/utils/app'
-import { ACCESS_PAGES, getIntegrationPages } from '@/utils/navigation'
+import { getAccessPages, getIntegrationPages } from '@/utils/navigation'
+import { GatewaySsoContext } from '@/contexts/gatewaySsoContext'
 import {
   BillingIssueCard,
   BillingIssueNoticeState,
@@ -898,6 +899,7 @@ const MobileMoreMenu = ({
 )
 
 const Sidebar = () => {
+  const accessPages = getAccessPages(useContext(GatewaySsoContext))
   const { sidebarState, setUserPreference } = useContext(SidebarContext)
   // Windows too narrow for the full sidebar get the icon rail, whatever the user chose
   const [isAutoCollapsed, setIsAutoCollapsed] = useState(false)
@@ -1145,7 +1147,7 @@ const Sidebar = () => {
       href: `/${team}/access/members`,
       icon: <FaUsersCog />,
       active: section === `access`,
-      sublinks: ACCESS_PAGES.map(({ name, link }) => ({
+      sublinks: accessPages.map(({ name, link }) => ({
         name,
         href: `/${team}/access/${link}`,
         active: section === 'access' && page === link,

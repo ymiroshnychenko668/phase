@@ -3,6 +3,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { useQuery } from '@apollo/client'
 import { usePathname } from 'next/navigation'
 import Sidebar from '@/components/layout/Sidebar'
+import AccessLayout from '@/app/[team]/access/layout'
+import { GatewaySsoContext } from '@/contexts/gatewaySsoContext'
 import { SidebarContext } from '@/contexts/sidebarContext'
 import {
   useCanReadAgentRequests,
@@ -139,6 +141,36 @@ describe('Sidebar attention', () => {
     kind: 'CONNECTION_SETUP',
     agentName,
   })
+
+  test.each([true, false])(
+    'keeps sidebar and Access tabs aligned with gateway SSO %s',
+    async (gateway) => {
+      ;(usePathname as jest.Mock).mockReturnValue('/acme/access/authentication')
+      ;(usePendingAgentRequests as jest.Mock).mockReturnValue([])
+      const params = Promise.resolve({ team: 'acme' })
+      await act(async () => {
+        root.render(
+          <GatewaySsoContext.Provider value={gateway}>
+            <Sidebar />
+            <AccessLayout params={params}>Authentication settings</AccessLayout>
+          </GatewaySsoContext.Provider>
+        )
+      })
+      const tabs = Array.from(container.querySelectorAll('[role="tab"]'), (tab) =>
+        tab.getAttribute('href')
+      )
+      const links = desktopLinksUnder('/acme/access/').map(({ href }) => href)
+      // The Access section itself also links to Members.
+      expect(links.slice(1)).toEqual(tabs)
+      expect(tabs).toContain('/acme/access/roles')
+      expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(
+        'Authentication'
+      )
+      for (const page of ['sso', 'scim']) {
+        expect(tabs.includes(`/acme/access/${page}`)).toBe(!gateway)
+      }
+    }
+  )
 
   test('lists the most recently active Agents under AI Agents, then a link to the rest', async () => {
     letReadAgents()

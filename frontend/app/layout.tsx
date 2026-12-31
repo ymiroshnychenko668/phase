@@ -61,13 +61,14 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   // Rendered on the server so the first paint uses the saved theme (makes every route dynamic)
   const savedTheme = parseTheme((await cookies()).get(THEME_KEY)?.value)
   const theme = savedTheme ?? DEFAULT_THEME
+  const gatewaySso = process.env.ENABLE_GATEWAY_SSO === 'true'
 
   return (
     // No class for the system theme: the dark: variant then follows the OS (tailwind.config.js)
     <html
       lang="en"
       className={theme === 'system' ? undefined : theme}
-      data-gateway-sso={process.env.ENABLE_GATEWAY_SSO === 'true' ? 'true' : undefined}
+      data-gateway-sso={gatewaySso ? 'true' : undefined}
     >
       <head>
         <link rel="icon" type="image/svg+xml" href={`/favicon.svg`} key="favicon" />
@@ -79,7 +80,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           color="#000000"
         />
       </head>
-      <Providers savedTheme={savedTheme}>
+      <Providers savedTheme={savedTheme} gatewaySso={gatewaySso}>
         <body
           className={`${inter.variable} ${jetbrains_mono.variable} font-sans w-full bg-neutral-200 dark:bg-neutral-900 min-h-screen antialiased`}
         >

@@ -1,6 +1,7 @@
 import { Disclosure, Transition } from '@headlessui/react'
 import clsx from 'clsx'
-import { Dispatch, SetStateAction } from 'react'
+import { Dispatch, SetStateAction, useContext } from 'react'
+import { GatewaySsoContext } from '@/contexts/gatewaySsoContext'
 import { FaChevronRight } from 'react-icons/fa'
 import { camelCaseToSpaces } from '@/utils/copy'
 import {
@@ -37,6 +38,12 @@ export const PermissionSection = ({
   isAppResource = false,
   disabled = false,
 }: PermissionSectionProps) => {
+  const gatewaySso = useContext(GatewaySsoContext)
+  // Filter display rows only. Editing another permission must preserve existing grants.
+  const rows = Object.entries(availablePermissions).filter(
+    ([resource]) => !gatewaySso || isAppResource || (resource !== 'SSO' && resource !== 'SCIM')
+  )
+
   const actionIsActive = (resource: string, action: string) =>
     (rolePolicy[permissionKeyFor(resource, isAppResource)]?.[resource] ?? []).includes(action)
 
@@ -132,7 +139,7 @@ export const PermissionSection = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-500/20">
-                  {Object.entries(availablePermissions).map(([resource, allowedActions]) => (
+                  {rows.map(([resource, allowedActions]) => (
                     <tr key={resource}>
                       <th
                         scope="row"

@@ -1,5 +1,5 @@
 import {
-  ACCESS_PAGES,
+  getAccessPages,
   generateBreadcrumbs,
   generatePageTitle,
   getIntegrationPages,
@@ -41,8 +41,22 @@ describe('section pages', () => {
   })
 
   it('gives every access page a unique link', () => {
-    const links = ACCESS_PAGES.map((page) => page.link)
+    const links = getAccessPages(false).map((page) => page.link)
     expect(new Set(links).size).toBe(links.length)
+  })
+
+  it('hides only the two identity setup pages on gateway deployments', () => {
+    const standard = getAccessPages(false).map(({ link }) => link)
+    expect(standard).toEqual(expect.arrayContaining(['sso', 'scim']))
+    expect(getAccessPages(true).map(({ link }) => link)).toEqual([
+      'members',
+      'service-accounts',
+      'teams',
+      'roles',
+      'identities',
+      'authentication',
+      'network',
+    ])
   })
 })
 

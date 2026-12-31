@@ -27,7 +27,7 @@ export type SectionPage = {
 }
 
 // Sub-pages of the org-level sections, shared by the sidebar and each section's tab bar.
-export const ACCESS_PAGES: SectionPage[] = [
+const ACCESS_PAGES: SectionPage[] = [
   { name: 'Members', link: 'members' },
   { name: 'Service Accounts', link: 'service-accounts' },
   { name: 'Teams', link: 'teams' },
@@ -38,6 +38,11 @@ export const ACCESS_PAGES: SectionPage[] = [
   { name: 'Authentication', link: 'authentication' },
   { name: 'Network', link: 'network' },
 ]
+
+const GATEWAY_ACCESS_PAGES = ACCESS_PAGES.filter(({ link }) => link !== 'sso' && link !== 'scim')
+
+export const getAccessPages = (gatewaySso: boolean) =>
+  gatewaySso ? GATEWAY_ACCESS_PAGES : ACCESS_PAGES
 
 export const getIntegrationPages = (
   canReadLogStreams: boolean,

@@ -1,6 +1,7 @@
 'use client'
 
 import { ThemeProvider } from '@/contexts/themeContext'
+import { GatewaySsoContext } from '@/contexts/gatewaySsoContext'
 import { UserProvider } from '@/contexts/userContext'
 import { ApolloProvider } from '@apollo/client'
 import { graphQlClient } from '@/apollo/client'
@@ -22,9 +23,11 @@ installPopStateGuard()
 
 export default function Providers({
   savedTheme,
+  gatewaySso,
   children,
 }: {
   savedTheme: Theme | null
+  gatewaySso: boolean
   children: React.ReactNode
 }) {
   const pathname = usePathname()
@@ -48,7 +51,11 @@ export default function Providers({
           <ApolloProvider client={graphQlClient}>
             <OrganisationProvider>
               <KeyringProvider>
-                <PostHogProvider client={posthog}>{children}</PostHogProvider>
+                <PostHogProvider client={posthog}>
+                  <GatewaySsoContext.Provider value={gatewaySso}>
+                    {children}
+                  </GatewaySsoContext.Provider>
+                </PostHogProvider>
               </KeyringProvider>
             </OrganisationProvider>
           </ApolloProvider>

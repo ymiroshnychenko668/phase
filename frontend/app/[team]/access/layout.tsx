@@ -5,7 +5,8 @@ import { Tab } from '@headlessui/react'
 import clsx from 'clsx'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { ACCESS_PAGES } from '@/utils/navigation'
+import { getAccessPages } from '@/utils/navigation'
+import { GatewaySsoContext } from '@/contexts/gatewaySsoContext'
 
 export default function AccessLayout(props: {
   params: Promise<{ team: string }>
@@ -19,7 +20,7 @@ export default function AccessLayout(props: {
 
   const [tabIndex, setTabIndex] = useState(0)
 
-  const tabs = ACCESS_PAGES
+  const tabs = getAccessPages(useContext(GatewaySsoContext))
 
   useEffect(() => {
     const activeTabIndex = () => {
