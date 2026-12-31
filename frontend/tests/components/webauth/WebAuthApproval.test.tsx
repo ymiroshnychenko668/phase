@@ -621,11 +621,19 @@ describe('the CLI login approval form', () => {
       expect(button('Approve').disabled).toBe(false)
     })
 
-    test('24 hours when neither the CLI nor this browser has a say', async () => {
-      await mount()
-      expect(byId<HTMLSelectElement>('webauth-expiry')!.value).toBe(String(DAY))
-      expect(text()).not.toContain('Your saved choice on this browser.')
-      expect(text()).toMatch(/Expires [A-Z][a-z]{2} \d{1,2}(st|nd|rd|th), \d{1,2}:\d{2} [AP]M/)
+    test.each([
+      [30, 'Dec 31st, 1:54 PM'],
+      [31, 'Jan 1st, 2027, 1:54 PM'],
+    ] as const)('defaults to 24 hours on December %i with no CLI or browser choice', async (day, label) => {
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, day, 13, 54).getTime())
+      try {
+        await mount()
+        expect(byId<HTMLSelectElement>('webauth-expiry')!.value).toBe(String(DAY))
+        expect(text()).not.toContain('Your saved choice on this browser.')
+        expect(text()).toContain(`Expires ${label}`)
+      } finally {
+        clock.mockRestore()
+      }
     })
 
     test('the six choices, in order', async () => {
