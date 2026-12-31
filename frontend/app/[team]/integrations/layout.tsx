@@ -31,10 +31,10 @@ export default function AccessLayout(props: {
       userHasGlobalAccess(activeOrganisation.role?.permissions)
     : false
 
-  const manageCarbon = userIsAdmin(activeOrganisation?.role?.name ?? '')
+  const canManageAdminIntegrations = userIsAdmin(activeOrganisation?.role?.name ?? '')
   const tabs = useMemo(
-    () => getIntegrationPages(userCanReadLogStreams, manageCarbon),
-    [userCanReadLogStreams, manageCarbon]
+    () => getIntegrationPages(userCanReadLogStreams, canManageAdminIntegrations),
+    [userCanReadLogStreams, canManageAdminIntegrations]
   )
 
   useEffect(() => {
@@ -55,7 +55,7 @@ export default function AccessLayout(props: {
       </div>
 
       <Tab.Group selectedIndex={tabIndex} onChange={(index) => setTabIndex(index)}>
-        <Tab.List className="flex gap-2 w-full border-b border-neutral-500/20 max-md:overflow-x-auto max-md:[scrollbar-width:none]">
+        <Tab.List className="flex shrink-0 gap-2 w-full border-b border-neutral-500/20 overflow-x-auto [scrollbar-width:none]">
           {tabs.map((tab) => (
             <Tab as={Fragment} key={tab.name}>
               {({ selected }) => (
@@ -66,7 +66,7 @@ export default function AccessLayout(props: {
                       : `/${params.team}/integrations`
                   }
                   className={clsx(
-                    'p-2 text-xs font-medium border-b md:-mb-px whitespace-nowrap focus:outline-none transition ease',
+                    'p-2 text-xs font-medium border-b whitespace-nowrap focus:outline-none transition ease',
                     selected
                       ? 'border-emerald-500 font-semibold text-zinc-900 dark:text-zinc-100'
                       : 'border-transparent text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'

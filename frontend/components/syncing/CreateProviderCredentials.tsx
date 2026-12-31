@@ -1,4 +1,5 @@
 import { ProviderType } from '@/apollo/graphql'
+import { getCsrfToken } from '@/apollo/client'
 import GetProviderList from '@/graphql/queries/syncing/getProviders.gql'
 import GetSavedCredentials from '@/graphql/queries/syncing/getSavedCredentials.gql'
 import SaveNewProviderCreds from '@/graphql/mutations/syncing/saveNewProviderCreds.gql'
@@ -34,6 +35,64 @@ export type CreatedProviderCredential = {
   name: string
   providerId: string
   revision: string
+}
+
+const openAIValidationErrors: Record<string, string> = {
+  access: 'An organisation owner or admin must validate OpenAI credentials.',
+  invalid: 'Check the format of the OpenAI Admin API key and try again.',
+  invalid_reply: 'OpenAI returned an unexpected reply. Check the configured gateway.',
+  configuration: 'Ask the operator to verify the configured OpenAI gateway.',
+  not_found: 'The OpenAI projects endpoint was not found. Check the configured gateway.',
+  conflict: 'OpenAI reported a conflict. Try validating the key again.',
+  storage: 'Phase could not read the credential data. Try again.',
+}
+
+// Only an explicitly disabled gateway can fall back to GraphQL.
+export async function validateOpenAICredentials(
+  org: string,
+  credentials: string
+): Promise<{ valid: boolean; error?: string } | null> {
+  const signIn = { valid: false, error: 'Sign in again to validate OpenAI credentials.' }
+  const unavailable = {
+    valid: false,
+    error:
+      'OpenAI could not be reached through the configured Phase gateway. Ask the operator to check egress.',
+  }
+  const failed = {
+    valid: false,
+    error: 'Could not reach the Phase gateway to validate OpenAI credentials. Try again.',
+  }
+  try {
+    const csrf = await getCsrfToken()
+    if (!csrf) return signIn
+    const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_API_BASE}/auth/openai/`, {
+      method: 'POST',
+      credentials: 'include',
+      redirect: 'error',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
+      body: JSON.stringify({ org, action: 'validate', credentials }),
+    })
+    if (response.status === 401) return signIn
+    const result = await response.json().catch(() => null)
+    const code = result?.code
+    if (response.status === 404 && code === 'disabled') return null
+    if (code === 'reauth_required') return signIn
+    if (typeof code === 'string' && Object.hasOwn(openAIValidationErrors, code)) {
+      return { valid: false, error: openAIValidationErrors[code] }
+    }
+    if (response.status === 503 || code === 'unavailable') return unavailable
+    if (code === 'denied' || (response.status === 200 && result?.valid === false)) {
+      return {
+        valid: false,
+        error:
+          'The provider rejected these credentials. Verify the OpenAI Admin API key and permissions, then try again.',
+      }
+    }
+    return response.status === 200 && !code && result?.valid === true ? { valid: true } : failed
+  } catch {
+    return failed
+  }
 }
 
 export const ProviderCard = (props: { provider: ProviderType }) => {
@@ -177,14 +236,20 @@ export const CreateProviderCredentials = (props: {
     if (ROTATION_PROVIDER_IDS.includes(provider.id)) {
       setValidating(true)
       try {
-        const { data: validationData } = await validateRotationCreds({
-          variables: {
-            organisationId: organisation!.id,
-            providerId: provider.id,
-            credentials: encryptedCredentials,
-          },
-        })
-        const result = validationData?.validateRotationCredentials
+        let result =
+          provider.id === 'openai' && organisation?.id
+            ? await validateOpenAICredentials(organisation.id, encryptedCredentials)
+            : null
+        if (result === null) {
+          const { data } = await validateRotationCreds({
+            variables: {
+              organisationId: organisation!.id,
+              providerId: provider.id,
+              credentials: encryptedCredentials,
+            },
+          })
+          result = data?.validateRotationCredentials
+        }
         if (!result?.valid) {
           setValidationError(
             result?.error || 'The provider rejected these credentials. Verify the key is correct.'
@@ -368,7 +433,7 @@ export const CreateProviderCredentials = (props: {
         )}
 
         {provider && authMethod === 'token' && (
-          <Input required value={name} setValue={(value) => setName(value)} label="Name" />
+          <Input required maxLength={64} value={name} setValue={setName} label="Name" />
         )}
 
         {validationError && authMethod === 'token' && (

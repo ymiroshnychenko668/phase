@@ -1,17 +1,19 @@
-import requests
+import os
 import re
 import urllib.parse
 from collections import defaultdict
 from secrets import token_hex
 
 import graphene
-from urllib3.util import parse_url
+import requests
 from django.apps import apps
 from django.conf import settings
+from urllib3.util import parse_url
+
 from api.utils import safe_requests
+from api.utils.gitlab_tokens import gitlab_origin, gitlab_public_origin
 from api.utils.network import validate_url_is_safe
 from api.utils.safe_requests import describe_error, describe_response
-
 from api.utils.syncing.auth import decrypt_credential_values, get_credentials
 
 # GitLab's default environment scope: the variable is available to every environment.
@@ -164,6 +166,41 @@ def _redirect_address(url):
     return f"{scheme}://{host}" + ("" if port == DEFAULT_PORTS[scheme] else f":{port}")
 
 
+def _rewrite_configured_gitlab_origin(url):
+    """Keep the public URL for redirects and use the configured route only for transport."""
+    origin = gitlab_origin()
+    if not origin:
+        return url, None
+    target = _connection_target(url)
+    if target is None:
+        return url, None
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is not None or parsed.port == 0:
+        return url, None
+    # Match whole path segments. Never let URL normalization escape a gateway prefix.
+    if any(part in (".", "..") for part in urllib.parse.unquote(parsed.path).split("/")):
+        return url, None
+    gateway = urllib.parse.urlsplit(origin)
+    public = urllib.parse.urlsplit(gitlab_public_origin())
+    cafile = os.getenv("GITLAB_ROTATION_CA") or None
+    # When the two paths share an authority, prefer the more specific prefix.
+    for base in sorted((gateway, public), key=lambda base: len(base.path), reverse=True):
+        prefix = base.path
+        if not base.netloc or target != _connection_target(base.geturl()) or not (
+            parsed.path == prefix or parsed.path.startswith(prefix + "/")
+        ):
+            continue
+        if base == gateway:
+            return url, cafile
+        rewritten = gateway._replace(
+            path=gateway.path + parsed.path[len(prefix) :],
+            query=parsed.query,
+            fragment=parsed.fragment,
+        )
+        return rewritten.geturl(), cafile
+    return url, None
+
+
 def gitlab_request(method, url, **kwargs):
     """
     Make a request to the GitLab API. Redirects are only followed on the same host,
@@ -174,9 +211,13 @@ def gitlab_request(method, url, **kwargs):
 
     kwargs.setdefault("timeout", GITLAB_REQUEST_TIMEOUT)
     for _ in range(GITLAB_MAX_REDIRECTS + 1):
+        transport_url, cafile = _rewrite_configured_gitlab_origin(url)
+        req_kwargs = kwargs.copy()
+        if cafile is not None:
+            req_kwargs.setdefault("verify", cafile)
         try:
             response = safe_requests.request(
-                method, url, allow_redirects=False, **kwargs
+                method, transport_url, allow_redirects=False, **req_kwargs
             )
         except requests.exceptions.InvalidHeader:
             # The original message contains the header value, i.e. the token

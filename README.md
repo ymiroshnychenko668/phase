@@ -2,7 +2,7 @@
 
 Secrets management for teams and AI agents.
 
-This self-hosted fork supports [Carbon personal access token rotation](CARBON.md).
+This self-hosted fork rotates [Carbon](CARBON.md) and [GitLab](GITLAB.md) access tokens and [OpenAI](OPENAI.md) project API keys.
 
 ---
 

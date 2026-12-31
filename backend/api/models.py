@@ -1165,6 +1165,89 @@ class CarbonRotation(models.Model):
         ]
 
 
+class GitLabRotation(models.Model):
+    """One GitLab token published to an owner's environment."""
+
+    id = models.TextField(primary_key=True, default=uuid4, editable=False)
+    owner = models.ForeignKey(OrganisationMember, on_delete=models.CASCADE)
+    environment = models.ForeignKey(Environment, on_delete=models.CASCADE)
+    authentication = models.ForeignKey(
+        "ProviderCredentials", null=True, blank=True, on_delete=models.SET_NULL
+    )
+    key = models.CharField(max_length=64)
+    origin = models.CharField(max_length=255)
+    token_kind = models.CharField(max_length=16)
+    target_id = models.CharField(max_length=128, blank=True)
+    target_name = models.CharField(max_length=255, blank=True)
+    token_name = models.CharField(max_length=128, blank=True)
+    scopes = models.JSONField(default=list)
+    access_level = models.IntegerField(null=True, blank=True)
+    ttl_days = models.IntegerField(default=30)
+    renew_before_days = models.IntegerField(default=7)
+    grace_seconds = models.IntegerField(default=3600)
+    # Keep the sealed replacement until publication, or until the next self-rotation.
+    sealed_self_token = models.TextField(blank=True)
+    current_token_id = models.CharField(max_length=64, blank=True)
+    previous_token_id = models.CharField(max_length=64, blank=True)
+    retire_after = models.DateTimeField(null=True, blank=True)
+    secret = models.OneToOneField(Secret, null=True, blank=True, on_delete=models.SET_NULL)
+    published_digest = models.CharField(max_length=64, blank=True)
+    automatic = models.BooleanField(default=True)
+    revoking = models.BooleanField(default=False)
+    rotating = models.BooleanField(default=False)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    last_issued_at = models.DateTimeField(null=True, blank=True)
+    checked_at = models.DateTimeField(null=True, blank=True)
+    next_check = models.DateTimeField(default=timezone.now, db_index=True)
+    error = models.CharField(max_length=32, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["environment", "key"], name="gitlab_rotation_environment_key"
+            ),
+        ]
+
+
+class OpenAIRotation(models.Model):
+    """Track OpenAI service accounts while their keys overlap during rotation."""
+
+    id = models.TextField(primary_key=True, default=uuid4, editable=False)
+    owner = models.ForeignKey(OrganisationMember, on_delete=models.CASCADE)
+    environment = models.ForeignKey(Environment, on_delete=models.CASCADE)
+    authentication = models.ForeignKey(
+        "ProviderCredentials", null=True, blank=True, on_delete=models.SET_NULL
+    )
+    key = models.CharField(max_length=64)
+    origin = models.CharField(max_length=255)
+    project_id = models.CharField(max_length=128)
+    project_name = models.CharField(max_length=255, blank=True)
+    name_prefix = models.CharField(max_length=64, default="phase-sa")
+    rotation_days = models.IntegerField(default=30)
+    grace_seconds = models.IntegerField(default=3600)
+    current_sa_id = models.CharField(max_length=128, blank=True)
+    current_key_id = models.CharField(max_length=128, blank=True)
+    previous_sa_id = models.CharField(max_length=128, blank=True)
+    retire_after = models.DateTimeField(null=True, blank=True)
+    secret = models.OneToOneField(Secret, null=True, blank=True, on_delete=models.SET_NULL)
+    published_digest = models.CharField(max_length=64, blank=True)
+    automatic = models.BooleanField(default=True)
+    revoking = models.BooleanField(default=False)
+    rotating = models.BooleanField(default=False)
+    next_rotation_at = models.DateTimeField(null=True, blank=True)
+    last_issued_at = models.DateTimeField(null=True, blank=True)
+    checked_at = models.DateTimeField(null=True, blank=True)
+    next_check = models.DateTimeField(default=timezone.now, db_index=True)
+    error = models.CharField(max_length=32, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["environment", "key"], name="openai_rotation_environment_key"
+            ),
+        ]
+
+
 class DynamicSecret(models.Model):
 
     PROVIDER_CHOICES = [("aws", "AWS")]

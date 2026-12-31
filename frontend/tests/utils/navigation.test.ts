@@ -23,15 +23,21 @@ describe('section pages', () => {
     ])
   })
 
-  it('offers Carbon separately from log stream access', () => {
-    expect(getIntegrationPages(false, true).map((page) => page.link)).toEqual([
-      '',
-      'syncs',
-      'dynamic-secrets',
-      'rotating-secrets',
-      'carbon',
+  it('offers administrator integrations independently of log stream access', () => {
+    const regular = getIntegrationPages(false)
+    const admin = [
+      { name: 'Carbon', link: 'carbon' },
+      { name: 'GitLab', link: 'gitlab' },
+      { name: 'OpenAI', link: 'openai' },
+    ]
+    expect(getIntegrationPages(false, false)).toEqual(regular)
+    expect(getIntegrationPages(true, false)).toEqual(getIntegrationPages(true))
+    expect(getIntegrationPages(false, true)).toEqual([...regular, ...admin])
+    expect(getIntegrationPages(true, true)).toEqual([
+      ...regular,
+      ...admin,
+      { name: 'Log Streams', link: 'log-streams' },
     ])
-    expect(getIntegrationPages(true, false).find((page) => page.link === 'carbon')).toBeUndefined()
   })
 
   it('gives every access page a unique link', () => {

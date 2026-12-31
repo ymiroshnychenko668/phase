@@ -189,6 +189,18 @@ class Command(BaseCommand):
             init_carbon_rotations()
         except Exception:
             logger.exception("Failed to register Carbon PAT maintenance")
+        try:
+            from api.tasks.gitlab_tokens import init_gitlab_rotations
+
+            init_gitlab_rotations()
+        except Exception:
+            logger.exception("Failed to register GitLab token maintenance")
+        try:
+            from api.tasks.openai_keys import init_openai_rotations
+
+            init_openai_rotations()
+        except Exception:
+            logger.exception("Failed to register OpenAI key maintenance")
 
         processes = [
             multiprocessing.Process(

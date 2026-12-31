@@ -133,14 +133,21 @@ export const UpdateProviderCredentials = (props: {
       ) {
         setValidating(true)
         try {
-          const { data: validationData } = await validateRotationCreds({
-            variables: {
-              organisationId: organisation!.id,
-              providerId: provider!.id,
-              credentials: encryptedCredentials,
-            },
-          })
-          const result = validationData?.validateRotationCredentials
+          let result = null
+          if (provider?.id === 'openai' && organisation?.id) {
+            const { validateOpenAICredentials } = await import('./CreateProviderCredentials')
+            result = await validateOpenAICredentials(organisation.id, encryptedCredentials)
+          }
+          if (result === null) {
+            const { data } = await validateRotationCreds({
+              variables: {
+                organisationId: organisation!.id,
+                providerId: provider!.id,
+                credentials: encryptedCredentials,
+              },
+            })
+            result = data?.validateRotationCredentials
+          }
           if (!result?.valid) {
             setValidationError(
               result?.error || 'The provider rejected these credentials. Verify the key is correct.'
@@ -205,6 +212,7 @@ export const UpdateProviderCredentials = (props: {
 
       <Input
         required
+        maxLength={64}
         value={name}
         setValue={(value) => handleNameChange(value)}
         label="Name"

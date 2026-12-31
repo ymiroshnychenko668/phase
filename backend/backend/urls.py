@@ -57,6 +57,8 @@ from api.views.auth_password import (
 from api.views.auth_mfa import mfa_options, mfa_verify
 from api.views.gateway import gateway_login
 from api.views.carbon import carbon_rotations
+from api.views.gitlab_tokens import gitlab_rotations
+from api.views.openai_keys import openai_rotations
 from api.views.webauth import (
     WebAuthCompleteView,
     WebAuthOpenView,
@@ -81,6 +83,8 @@ urlpatterns = [
     path("auth/gateway/", gateway_login),
     path("auth/carbon/", carbon_rotations),
     path("auth/carbon/connect/", carbon_rotations, {"enrollment": True}),
+    path("auth/gitlab/", gitlab_rotations),
+    path("auth/openai/", openai_rotations),
     path("auth/csrf/", csrf_token),
     path("auth/config/", auth_config),
     path("auth/sso/org/<str:config_id>/authorize/", OrgSSOAuthorizeView.as_view()),
