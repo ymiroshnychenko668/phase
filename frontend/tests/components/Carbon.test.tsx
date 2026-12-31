@@ -34,7 +34,10 @@ describe('Carbon personal tokens', () => {
   let root: Root
   const fetch = jest.fn()
   function answer(connections: (typeof connection)[]) {
-    return { ok: true, json: async () => ({ environments: [destination], connections }) }
+    return {
+      ok: true,
+      json: async () => ({ direct: false, environments: [destination], connections }),
+    }
   }
   const button = (name: string) =>
     Array.from(host.querySelectorAll('button')).find((item) => item.textContent === name)!
@@ -51,6 +54,103 @@ describe('Carbon personal tokens', () => {
     await act(async () => root.unmount())
     host.remove()
     globalThis.fetch = original
+  })
+
+  const direct = (connections: (typeof connection)[] = []) => ({
+    ok: true,
+    json: async () => ({ direct: true, environments: [destination], connections }),
+  })
+  const company = { id: 'company', name: 'Our company' }
+  const discovery = (companies: (typeof company)[]) => ({
+    ok: true,
+    json: async () => ({ companies }),
+  })
+
+  it('uses the sole SSO company and sends only the selected destination and consent from Phase', async () => {
+    const active = { ...connection, company: company.name }
+    fetch
+      .mockResolvedValueOnce(direct())
+      .mockResolvedValueOnce(discovery([company]))
+      .mockResolvedValueOnce(direct([active]))
+    await act(async () => root.render(<CarbonPage />))
+    expect(host.querySelector('input[name=grant]')).toBeNull()
+    expect(host.textContent).not.toContain('In Carbon')
+    expect(host.querySelector<HTMLSelectElement>('select[name=company]')?.value).toBe(company.id)
+    expect(fetch.mock.calls[1][0]).toMatch(/auth\/carbon\/connect\/$/)
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ org: 'org', action: 'companies' })
+    host.querySelector<HTMLSelectElement>('select[name=environment]')!.value = destination.id
+    await submit('Issue token')
+    expect(fetch).toHaveBeenCalledTimes(3)
+    const [url, options] = fetch.mock.calls[2]
+    expect(url).toMatch(/auth\/carbon\/connect\/$/)
+    expect(options.headers).toEqual({
+      'X-CSRFToken': 'fixture',
+      'Content-Type': 'application/json',
+    })
+    expect(JSON.parse(options.body)).toEqual({
+      org: 'org',
+      action: 'authorize',
+      company: company.id,
+      environment: destination.id,
+      days: 90,
+      automatic: true,
+      key: 'CARBON_PAT',
+    })
+    expect(host.textContent).toContain(company.name)
+    expect(host.textContent).toContain('Rotate now')
+    expect(host.querySelector('input[name=grant]')).toBeNull()
+  })
+
+  it('requires a choice for multiple companies and honors duration and manual rotation', async () => {
+    fetch
+      .mockResolvedValueOnce(direct())
+      .mockResolvedValueOnce(discovery([company, { id: 'other', name: 'Second' }]))
+      .mockResolvedValueOnce(direct([connection]))
+    await act(async () => root.render(<CarbonPage />))
+    const select = host.querySelector<HTMLSelectElement>('select[name=company]')!
+    expect(select.value).toBe('')
+    expect(select.required).toBe(true)
+    select.value = 'other'
+    host.querySelector<HTMLSelectElement>('select[name=environment]')!.value = destination.id
+    host.querySelector<HTMLInputElement>('input[name=days]')!.value = '180'
+    host.querySelector<HTMLInputElement>('input[name=automatic]')!.checked = false
+    await submit('Issue token')
+    expect(JSON.parse(fetch.mock.calls[2][1].body)).toMatchObject({
+      company: 'other',
+      days: 180,
+      automatic: false,
+    })
+  })
+
+  it('never offers a manual grant on a missing SSO membership or discovery failure', async () => {
+    fetch
+      .mockResolvedValueOnce(direct())
+      .mockResolvedValueOnce(discovery([]))
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce(discovery([company]))
+    await act(async () => root.render(<CarbonPage />))
+    expect(host.textContent).toContain('No eligible Carbon company')
+    expect(host.querySelector('input[name=grant]')).toBeNull()
+    expect(button('Issue token')).toBeUndefined()
+    await submit('Retry')
+    expect(host.querySelector('input[name=grant]')).toBeNull()
+    expect(button('Issue token')).toBeUndefined()
+    await submit('Retry')
+    expect(host.querySelector<HTMLSelectElement>('select[name=company]')?.value).toBe(company.id)
+    expect(
+      fetch.mock.calls.every(([, options]) =>
+        ['list', 'companies'].includes(JSON.parse(options.body).action)
+      )
+    ).toBe(true)
+  })
+
+  it('requires fresh SSO for discovery without falling back to a pasted grant', async () => {
+    mockFresh = false
+    fetch.mockResolvedValueOnce(direct())
+    await act(async () => root.render(<CarbonPage />))
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('input[name=grant]')).toBeNull()
+    expect(host.querySelector('a')?.getAttribute('href')).toContain('reauth=1')
   })
 
   it('keeps the grant out of URLs and rendered results and sends it only for connection', async () => {

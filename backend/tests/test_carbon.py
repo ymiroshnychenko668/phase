@@ -1,5 +1,6 @@
 """Exercise the ordinary Phase secret store with synthetic Carbon credentials."""
 
+import hashlib
 import json
 import secrets
 import time
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+import jwt
 import pytest
 from api.models import (
     App,
@@ -26,6 +28,7 @@ from api.tasks.carbon import sweep_carbon_rotations
 from api.utils.carbon import RotationError, carbon_call, carbon_origin
 from api.utils.crypto import decrypt_asymmetric, encrypt_asymmetric, get_server_keypair
 from api.utils.secrets import get_environment_keys
+from cryptography.hazmat.primitives.asymmetric import rsa
 from django.test import Client
 from django.utils import timezone
 
@@ -66,10 +69,15 @@ def setup(db, monkeypatch, client):
         "previous": None,
     }
     issued = {}
+    credentials = {hashlib.sha256(grant.encode()).hexdigest()}
 
     def send(connection, method, path, payload, headers):
         assert method == "POST" and path == "/api/v1/phase-rotation"
-        assert headers["Authorization"] == "Bearer " + grant
+        assert headers["Authorization"].startswith("Bearer cvrot_")
+        assert (
+            hashlib.sha256(headers["Authorization"][7:].encode()).hexdigest()
+            in credentials
+        )
         call = json.loads(payload)
         reply = state.copy()
         if call["action"] == "issue":
@@ -387,3 +395,272 @@ def test_worker_bootstrap_is_opt_in_and_never_queues_a_grant(monkeypatch, settin
             300,
             queue_name="maintenance",
         )
+
+
+@pytest.fixture
+def direct(setup, monkeypatch, tmp_path):
+    ctx = setup
+    signer = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = jwt.algorithms.RSAAlgorithm.to_jwk(signer.public_key(), as_dict=True)
+    jwks = tmp_path / "keys.json"
+    jwks.write_text(
+        json.dumps({"keys": [dict(public, kid="test", use="sig", alg="RS256")]})
+    )
+    now = int(time.time())
+    claims = dict(
+        iss="https://id.example.org",
+        aud="carbon-enrollment",
+        azp="test-client",
+        sub="owner-id",
+        sid="session",
+        email=ctx.user.email,
+        email_verified=True,
+        groups=["/owners"],
+        typ="Bearer",
+        auth_time=now - 30,
+        iat=now,
+        exp=now + 300,
+    )
+    for name, value in {
+        "ENABLE_GATEWAY_SSO": "true",
+        "GATEWAY_OIDC_ISSUER": claims["iss"],
+        "GATEWAY_OIDC_GROUP": "/owners",
+        "GATEWAY_OIDC_SUBJECT": claims["sub"],
+        "GATEWAY_OIDC_CLIENT": claims["azp"],
+        "GATEWAY_OIDC_JWKS": str(jwks),
+        "GATEWAY_LOCAL_USER_ID": str(ctx.user.pk),
+        "CARBON_OIDC_AUDIENCE": claims["aud"],
+    }.items():
+        monkeypatch.setenv(name, value)
+    session = ctx.client.session
+    session["auth_method"] = "sso"
+    session.save()
+
+    def access(**override):
+        return jwt.encode(
+            {**claims, **override}, signer, algorithm="RS256", headers={"kid": "test"}
+        )
+
+    token = access()
+    calls = []
+    company = {"id": "our-company", "name": "Our company"}
+    state = SimpleNamespace(reject=None, lose=False)
+
+    def send(connection, method, path, payload, headers):
+        if path != "/api/v1/phase-connect":
+            return ctx.send(connection, method, path, payload, headers)
+        assert method == "POST" and headers["Authorization"] == "Bearer " + token
+        assert "Cookie" not in headers
+        body = json.loads(payload)
+        calls.append(body)
+        if body["action"] == "companies":
+            answer = {"companies": [company], "ignore": "private"}
+        else:
+            assert body["action"] == "authorize"
+            assert set(body) == {
+                "action",
+                "name",
+                "companyId",
+                "expiresInDays",
+                "grantHash",
+                "preview",
+            }
+            assert body["companyId"] == company["id"]
+            link = CarbonRotation.objects.get()
+            assert link.grant_digest == body["grantHash"] and not link.grant_id
+            assert link.sealed_grant and link.sealed_nonce
+            assert not Secret.objects.filter(deleted_at=None).exists()
+            if state.reject:
+                connection.rejected = state.reject
+                return
+            ctx.credentials.add(body["grantHash"])
+            if state.lose:
+                raise TimeoutError
+            answer = {
+                "grantId": ctx.grant_id,
+                "grantExpiresAt": ctx.expires.isoformat(),
+            }
+        connection.reply = json.dumps(answer).encode()
+
+    def response(connection):
+        if hasattr(connection, "rejected"):
+            return SimpleNamespace(status=connection.rejected)
+        return ctx.response(connection)
+
+    monkeypatch.setattr("http.client.HTTPSConnection.request", send)
+    monkeypatch.setattr("http.client.HTTPSConnection.getresponse", response)
+
+    def submit(action="authorize", bearer=token, **fields):
+        defaults = (
+            {}
+            if action == "companies"
+            else {
+                "company": company["id"],
+                "days": 90,
+                "key": "CARBON_PAT",
+                "environment": str(ctx.env.pk),
+                "automatic": True,
+            }
+        )
+        return ctx.client.post(
+            ENDPOINT + "connect/",
+            {"org": str(ctx.org.pk), "action": action, **defaults, **fields},
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer " + bearer,
+        )
+
+    return SimpleNamespace(**locals())
+
+
+def test_direct_consent_publishes_only_the_pat_and_keeps_sso_out_of_jobs(direct):
+    d = direct
+    assert d.ctx.post("list").json()["direct"]
+    assert d.submit("companies").json() == {"companies": [d.company]}
+    assert not CarbonRotation.objects.exists()
+    response = d.submit()
+    assert response.status_code == 200
+    assert response.json()["connections"][0]["company"] == d.company["name"]
+    link = CarbonRotation.objects.get()
+    assert link.grant_id == d.ctx.grant_id and not link.sealed_nonce
+    first = next(iter(d.ctx.issued.values()))
+    assert _value(link.secret) == first
+    assert d.calls[-1]["expiresInDays"] == 90
+    for hidden in [first, link.sealed_grant, link.grant_digest, d.token, "cvrot_"]:
+        assert hidden not in response.content.decode()
+    assert d.token not in str(vars(link)) and d.token not in str(
+        dict(d.ctx.client.session)
+    )
+    assert d.submit().status_code == 409
+    assert sum(c["action"] == "authorize" for c in d.calls) == 1
+    assert d.ctx.post("rotate", id=link.pk).status_code == 200
+    assert d.ctx.post("revoke", id=link.pk).status_code == 200
+    assert not CarbonRotation.objects.exists()
+
+
+def test_direct_requires_session_and_verified_matching_gateway_token(
+    direct, monkeypatch
+):
+    d = direct
+    for overrides in (
+        {"sub": "other"},
+        {"azp": "other"},
+        {"aud": "test-client"},
+        {"email": "other@example.org"},
+        {"typ": "ID"},
+        {"groups": []},
+        {"auth_time": 1},
+        {"email_verified": False},
+        {"exp": 1},
+    ):
+        assert d.submit(bearer=d.access(**overrides)).status_code in (401, 403)
+    assert d.submit(bearer="invalid").status_code in (401, 403)
+    assert d.ctx.post("connect").status_code == 403
+    assert d.ctx.post("authorize").status_code in (400, 403)
+    assert d.submit("list").status_code in (400, 403)
+    assert d.submit(grant=d.ctx.grant).status_code == 400
+    assert d.submit(userId=str(d.ctx.user.pk)).status_code == 400
+    for days in [0, 366, True, "90", 1.5]:
+        assert d.submit(days=days).status_code == 400
+    assert d.submit(automatic="yes").status_code == 400
+    assert d.submit(key="../PAT").status_code == 400
+    assert d.submit(org=str(uuid4())).status_code == 403
+    assert not d.calls
+    assert d.submit(company="another").status_code == 403
+    assert not CarbonRotation.objects.exists()
+    session = d.ctx.client.session
+    session["auth_method"] = "password"
+    session.save()
+    assert d.submit().status_code == 403
+    session["auth_method"] = "sso"
+    session["auth_time"] = 0
+    session.save()
+    assert d.submit().json()["code"] == "reauth_required"
+    session["auth_time"] = int(time.time())
+    session.save()
+    monkeypatch.setenv("GATEWAY_LOCAL_USER_ID", str(uuid4()))
+    assert d.submit().status_code == 403
+    assert all(c["action"] == "companies" for c in d.calls)
+
+
+@pytest.mark.parametrize(
+    "status,code", [(401, "reauth_required"), (403, "identity"), (409, "conflict")]
+)
+def test_refused_consent_leaves_no_binding_or_secret(direct, status, code):
+    direct.state.reject = status
+    assert direct.submit().json()["code"] == code
+    assert not CarbonRotation.objects.exists() and not Secret.objects.exists()
+
+
+def test_lost_consent_reply_recovers_with_the_sealed_credential_only(direct):
+    d = direct
+    d.state.lose = True
+    assert d.submit().status_code == 503
+    link = CarbonRotation.objects.get()
+    assert (
+        not link.grant_id
+        and not link.secret
+        and link.sealed_grant
+        and link.sealed_nonce
+    )
+    CarbonRotation.objects.update(next_check=timezone.now() - timedelta(minutes=1))
+    sweep_carbon_rotations()
+    link.refresh_from_db()
+    assert link.grant_id == d.ctx.grant_id and not link.error
+    assert _value(link.secret) == next(iter(d.ctx.issued.values()))
+    assert sum(c["action"] == "authorize" for c in d.calls) == 1
+
+
+def test_enrollment_never_contacts_carbon_without_csrf_or_environment_access(direct):
+    d = direct
+    client = Client(enforce_csrf_checks=True)
+    client.force_login(d.ctx.user)
+    assert (
+        client.post(
+            ENDPOINT + "connect/",
+            {"action": "companies", "org": str(d.ctx.org.pk)},
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer " + d.token,
+        ).status_code
+        == 403
+    )
+    assert (
+        d.ctx.client.post(
+            ENDPOINT,
+            {"action": "list", "org": str(d.ctx.org.pk)},
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer " + d.token,
+        ).status_code
+        == 403
+    )
+    App.objects.update(sse_enabled=False)
+    assert d.submit().status_code == 403
+    assert not d.calls and not CarbonRotation.objects.exists()
+
+
+@pytest.mark.parametrize(
+    "companies",
+    [
+        None,
+        [{"id": "one", "name": ""}],
+        [{"id": "one", "name": "X"}] * 2,
+        [{"id": "x", "name": "A\nB"}],
+    ],
+)
+def test_company_discovery_rejects_ambiguous_or_invalid_metadata(direct, companies):
+    with patch(
+        "http.client.HTTPSConnection.getresponse",
+        return_value=SimpleNamespace(
+            status=200, read=lambda _: json.dumps({"companies": companies}).encode()
+        ),
+    ):
+        assert direct.submit().json() == {"code": "invalid_reply"}
+    assert not CarbonRotation.objects.exists()
+
+
+def test_only_gateway_can_supply_the_enrollment_credential(direct, monkeypatch):
+    monkeypatch.delenv("CARBON_OIDC_AUDIENCE")
+    assert direct.submit().json() == {"code": "configuration"}
+    assert direct.ctx.post("connect").status_code == 403
+    monkeypatch.setenv("ENABLE_GATEWAY_SSO", "false")
+    assert direct.submit().status_code == 403
+    assert not direct.calls

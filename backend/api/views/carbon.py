@@ -1,19 +1,31 @@
 """Session-only management of a member's own Carbon connections."""
 
 import json
+import os
+import time
 
+import jwt
 from api.models import CarbonRotation, Environment, OrganisationMember
-from api.tasks.carbon import app_permissions, connect, destinations, run_rotation
+from api.tasks.carbon import (
+    app_permissions,
+    authorize,
+    connect,
+    destinations,
+    run_rotation,
+)
 from api.utils.access.middleware import IsIPAllowed
 from api.utils.access.permissions import user_is_admin
-from api.utils.carbon import RotationError, carbon_origin
-from api.utils.reauth import REAUTH_ERROR, session_is_fresh
+from api.utils.carbon import RotationError, carbon_origin, enrollment_call
+from api.utils.reauth import AUTH_FRESHNESS_MAX_AGE, REAUTH_ERROR, session_is_fresh
+from api.views.gateway import verified_gateway_claims
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied
+from django.db import DatabaseError
 from django.http import JsonResponse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.debug import sensitive_variables
 from django.views.decorators.http import require_POST
+from nacl.exceptions import CryptoError
 
 
 def _member(request, org_id):
@@ -44,6 +56,40 @@ def _member(request, org_id):
     return member
 
 
+def _direct():
+    # An SSO deployment must never fall back to accepting a pasted credential.
+    return os.getenv("ENABLE_GATEWAY_SSO") == "true"
+
+
+@sensitive_variables()
+def _enrollment_token(request):
+    if (
+        not _direct()
+        or request.session.get("auth_method") != "sso"
+        or str(request.user.pk) != os.getenv("GATEWAY_LOCAL_USER_ID")
+    ):
+        raise RotationError("access")
+    audience = os.getenv("CARBON_OIDC_AUDIENCE")
+    if not audience or audience == os.getenv("GATEWAY_OIDC_CLIENT"):
+        raise RotationError("configuration")
+    try:
+        scheme, token = request.headers.get("Authorization", "").split(" ", 1)
+        if scheme != "Bearer" or not token:
+            raise ValueError
+        claims = verified_gateway_claims(token, access_audience=audience)
+    except (jwt.PyJWTError, KeyError, ValueError, TypeError, OSError):
+        raise RotationError("reauth_required") from None
+    if claims["email"].casefold() != request.user.email.casefold():
+        raise RotationError("access")
+    auth_time = claims.get("auth_time")
+    if (
+        type(auth_time) is not int
+        or not 0 <= time.time() - auth_time <= AUTH_FRESHNESS_MAX_AGE
+    ):
+        raise RotationError("reauth_required")
+    return token
+
+
 def _overview(member):
     environments = (
         destinations(member)
@@ -63,11 +109,13 @@ def _overview(member):
     ).order_by("key")
     return JsonResponse(
         {
+            "direct": _direct(),
             "environments": choices,
             "connections": [
                 {
                     "id": link.pk,
                     "key": link.key,
+                    "company": link.company,
                     "environment": link.environment_id,
                     "automatic": link.automatic,
                     "waiting": bool(link.previous_id),
@@ -89,10 +137,12 @@ def _overview(member):
 @require_POST
 @csrf_protect
 @sensitive_variables()
-def carbon_rotations(request):
+def carbon_rotations(request, enrollment=False):
     if not carbon_origin():
         return JsonResponse({"code": "disabled"}, status=404)
-    if not request.user.is_authenticated or request.headers.get("Authorization"):
+    if not request.user.is_authenticated or (
+        not enrollment and request.headers.get("Authorization")
+    ):
         return JsonResponse({"code": "access"}, status=403)
     if request.content_type != "application/json" or len(request.body) > 4096:
         return JsonResponse({"code": "invalid"}, status=400)
@@ -102,23 +152,52 @@ def carbon_rotations(request):
             raise RotationError("invalid")
         action = data.get("action")
         member = _member(request, data["org"])
+        if enrollment != (action in ("companies", "authorize")):
+            raise RotationError("invalid")
         if action == "list":
             return _overview(member)
         if not session_is_fresh(request):
             return JsonResponse(REAUTH_ERROR, status=401)
-        if action in ("connect", "schedule") and not isinstance(
+        if enrollment:
+            token = _enrollment_token(request)
+            if action == "companies":
+                if set(data) != {"org", "action"}:
+                    raise RotationError("invalid")
+                return JsonResponse(
+                    {"companies": enrollment_call(carbon_origin(), token, "companies")}
+                )
+        if action in ("authorize", "connect", "schedule") and not isinstance(
             data.get("automatic"), bool
         ):
             raise RotationError("invalid")
-        if action == "connect":
-            if not all(
-                isinstance(data.get(k), str) for k in ("environment", "key", "grant")
+        if action in ("authorize", "connect"):
+            if not enrollment and _direct():
+                raise RotationError("access")
+            strings = {"environment", "key", "company" if enrollment else "grant"}
+            allowed = strings | {"org", "action", "automatic"}
+            if enrollment:
+                allowed.add("days")
+            if set(data) != allowed or not all(
+                isinstance(data[k], str) for k in strings
             ):
                 raise RotationError("invalid")
             env = Environment.objects.get(
                 pk=data["environment"], app__organisation=member.organisation
             )
-            link = connect(member, env, data["key"], data["grant"], data["automatic"])
+            if enrollment:
+                link = authorize(
+                    member,
+                    env,
+                    data["key"],
+                    data["automatic"],
+                    data["company"],
+                    data["days"],
+                    token,
+                )
+            else:
+                link = connect(
+                    member, env, data["key"], data["grant"], data["automatic"]
+                )
             link_id = link.pk
         elif action in (
             "check",
@@ -136,11 +215,15 @@ def carbon_rotations(request):
         return _overview(member)
     except (ObjectDoesNotExist, PermissionDenied):
         return JsonResponse({"code": "access"}, status=403)
+    except (DatabaseError, CryptoError):
+        return JsonResponse({"code": "storage"}, status=503)
     except (ValueError, RecursionError):
         return JsonResponse({"code": "invalid"}, status=400)
     except RotationError as exc:
         status = {
             "invalid": 400,
+            "reauth_required": 401,
+            "identity": 403,
             "access": 403,
             "denied": 403,
             "unavailable": 503,

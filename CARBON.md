@@ -1,23 +1,24 @@
 # Carbon personal access tokens
 
-Use one grant per employee, company and client. A grant lets Phase issue, rotate and revoke one client's personal access token (PAT). Carbon shows the grant once. Phase encrypts it with the server key and publishes only the PAT as an ordinary encrypted secret. Anyone who can read that secret can act as the employee.
+## Connect in Phase
 
-## Enable on a self-hosted server
+1. Open **Integrations → Carbon** with a recent single sign-on session. Phase selects the only eligible company or asks you to choose one.
+2. Select a private app environment with server-side encryption and an unused root key such as `CARBON_PAT`. Check its readers and sync targets. They can act as you in Carbon.
+3. Set the access period (1–365 days, default 90) and select **Issue token**. Point the client at the Phase secret and reload it on changes.
 
-1. Use a Carbon installation with the Phase grant option and the [management endpoint](backend/api/utils/carbon.py) at `POST /api/v1/phase-rotation`. Standard Carbon PATs cannot authorize rotation.
-2. Set `CARBON_ROTATION_ORIGIN` to the fixed HTTPS origin on the Phase backend and worker. Set `CARBON_ROTATION_CA` to a trusted CA file for a private issuer. The client ignores proxy settings and rejects redirects. Leave the origin unset to disable the integration.
-3. Run the normal Phase migrations and restart the backend, frontend and RQ worker. The existing maintenance queue runs the [rotation job](backend/api/tasks/carbon.py). No separate service or Enterprise rotation module is required.
+Phase checks the signed-in owner, organisation role and environment permissions. Carbon matches the verified issuer and subject to an existing employee and checks the company again. An unlinked account or an additional Carbon MFA requirement blocks enrollment.
 
-## Connect a client
+## Manage access
 
-1. As a Phase Owner or Admin, choose an app with server-side encryption enabled and an environment restricted to the intended readers. Check its sync targets. Open **Integrations → Carbon** and confirm the destination is listed.
-2. In Carbon, open **Account settings → Security → New Token**. Select **Allow Phase to issue and rotate this token** and choose a grant lifetime. The default is 90 days.
-3. Paste the grant in Phase, select the environment and choose an unused key at the root, such as `CARBON_PAT`. Select **Issue token**. Configure the client to read that secret and reload it on changes.
+- A token lasts up to 30 days within the approved period. Automatic rotation starts seven days before expiry when a replacement extends access. **Rotate now** requests a replacement immediately.
+- **Waiting for client** means the old token is still valid until its own expiry or the next check after the new token's first accepted API call. Use **Check status** for an immediate check.
+- Phase retries incomplete writes and preserves unrelated edits to the secret. Before the access period ends, connect a new key and switch the client.
+- **Revoke** cancels the permission and both token generations. It removes only the unchanged Phase secret. Revoke before deleting an app or removing its owner. Carbon Security can revoke access if Phase is unavailable.
 
-## Rotation and revocation
+## Self-hosted setup
 
-- A PAT lasts up to 30 days and ends by the grant expiry. Automatic rotation starts seven days before expiry if a new PAT can extend access. **Rotate now** requests a replacement immediately.
-- When **Waiting for client** appears, reload the secret in the client and make an authenticated API request. Phase retires the old PAT on the next check after first use or expiry. **Check status** checks immediately. Neither token's original lifetime is extended.
-- Phase retries incomplete writes. It stops overwriting a secret if someone moved, replaced or deleted it. Restoring an old secret version does not reactivate a retired PAT.
-- Before consent expires, create a new grant in Carbon, connect it under a separate key and switch the client. Revoke the old grant after confirming the switch.
-- Use **Revoke** before deleting an app or removing the owner. This revokes both token generations in Carbon and removes the unchanged secret from Phase. If Phase is unavailable, revoke in Carbon Security. After Carbon refuses the grant, verify revocation there before removing the local connection.
+Configure `CARBON_ROTATION_ORIGIN` and optionally `CARBON_ROTATION_CA` for the backend and worker. Use a fixed HTTPS origin and allow only the two [private POST routes](backend/api/utils/carbon.py). Run migrations and restart Phase. The maintenance queue runs [rotation](backend/api/tasks/carbon.py).
+
+With gateway SSO, set `CARBON_OIDC_AUDIENCE` to the dedicated Carbon audience. Strip incoming browser authentication headers. Forward the gateway's short-lived access token only to `POST /auth/carbon/connect/`. Phase and Carbon both verify it. Carbon accepts the grant hash at `/api/v1/phase-connect`. Phase stores the encrypted grant for `/api/v1/phase-rotation` and publishes only the PAT. The worker requires no SSO token.
+
+Installations without gateway SSO retain manual grant import. Leaving the origin unset disables the integration.

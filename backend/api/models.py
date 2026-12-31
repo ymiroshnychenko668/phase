@@ -1138,6 +1138,7 @@ class CarbonRotation(models.Model):
     key = models.CharField(max_length=64)
     origin = models.CharField(max_length=255)
     grant_id = models.CharField(max_length=128, blank=True)
+    company = models.CharField(max_length=255, null=True, blank=True)
     grant_digest = models.CharField(max_length=64, unique=True)
     sealed_grant = models.TextField()
     # Persist the nonce before contacting Carbon. Retry a lost response or

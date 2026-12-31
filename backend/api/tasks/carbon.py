@@ -18,7 +18,14 @@ from api.utils.access.permissions import (
     user_is_admin,
 )
 from api.utils.audit_logging import log_secret_event
-from api.utils.carbon import GRANT, KEY, RotationError, carbon_call, carbon_origin
+from api.utils.carbon import (
+    GRANT,
+    KEY,
+    RotationError,
+    carbon_call,
+    carbon_origin,
+    enrollment_call,
+)
 from api.utils.crypto import decrypt_asymmetric, encrypt_asymmetric, get_server_keypair
 from api.utils.secrets import (
     check_for_duplicates_blind,
@@ -28,6 +35,7 @@ from api.utils.secrets import (
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import DatabaseError, IntegrityError, transaction
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 from nacl.exceptions import CryptoError
 
 logger = logging.getLogger(__name__)
@@ -132,9 +140,15 @@ def connect(member, env, key, grant, automatic):
     state, _ = carbon_call(origin, grant, "status")
     if state.current or state.previous:
         raise RotationError("bound")
+    return _reserve(member, env, key, automatic, origin, grant, state=state)
+
+
+def _reserve(member, env, key, automatic, origin, grant, *, state=None, company=None):
     try:
         with transaction.atomic():
             env = Environment.objects.select_for_update().get(pk=env.pk)
+            if not eligible(member, env):
+                raise RotationError("access")
             _destination(env, key)
             return CarbonRotation.objects.create(
                 owner=member,
@@ -142,14 +156,61 @@ def connect(member, env, key, grant, automatic):
                 origin=origin,
                 key=key,
                 automatic=automatic,
-                grant_id=state.grant_id,
-                grant_expires_at=state.grant_expires_at,
+                company=company,
+                grant_id=state.grant_id if state else "",
+                grant_expires_at=state.grant_expires_at if state else None,
+                next_check=timezone.now() + RETRY,
                 grant_digest=_digest(grant),
                 sealed_grant=_seal(grant),
                 sealed_nonce=_nonce(),
             )
     except IntegrityError:
         raise RotationError("bound") from None
+
+
+@sensitive_variables()
+def authorize(member, env, key, automatic, company_id, days, token):
+    if (
+        not KEY.fullmatch(key)
+        or type(days) is not int
+        or not 1 <= days <= 365
+        or not 0 < len(company_id) <= 128
+    ):
+        raise RotationError("invalid")
+    origin = carbon_origin()
+    if not origin or not eligible(member, env):
+        raise RotationError("access")
+    # Names come only from Carbon. It checks the membership again at the write.
+    companies = enrollment_call(origin, token, "companies")
+    company = next((c["name"] for c in companies if c["id"] == company_id), None)
+    if not company:
+        raise RotationError("identity")
+    # Commit the encrypted credential before Carbon receives its hash. If the reply
+    # gets lost the worker can finish without saving or refreshing the SSO token.
+    grant = "cvrot_" + secrets.token_urlsafe(32)
+    link = _reserve(member, env, key, automatic, origin, grant, company=company)
+    try:
+        with transaction.atomic():
+            link = CarbonRotation.objects.select_for_update().get(pk=link.pk)
+            link.grant_id, link.grant_expires_at = enrollment_call(
+                origin,
+                token,
+                "authorize",
+                companyId=company_id,
+                expiresInDays=days,
+                name=f"Phase · {key[:55]} · {str(link.pk)[-12:]}",
+                grantHash=link.grant_digest,
+                preview=grant[-5:],
+            )
+            link.save(update_fields=["grant_id", "grant_expires_at"])
+    except RotationError as exc:
+        pending = CarbonRotation.objects.filter(pk=link.pk, grant_id="")
+        if exc.code in ("invalid", "reauth_required", "identity", "conflict"):
+            pending.delete()
+        else:
+            pending.update(error=exc.code)
+        raise
+    return link
 
 
 def _publish(link, env, token):
@@ -263,6 +324,9 @@ def _run(link_id):
         state, token = carbon_call(link.origin, grant, "status")
         if not state.current or state.current.id != link.current_id:
             raise RotationError("conflict")
+    if not link.grant_id and not link.current_id and link.sealed_nonce and link.company:
+        # Only the first issue under the precommitted credential can finish enrollment.
+        link.grant_id = state.grant_id
     if state.grant_id != link.grant_id:
         raise RotationError("conflict")
     if token:

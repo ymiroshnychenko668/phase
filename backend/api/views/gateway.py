@@ -17,9 +17,9 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
 
 
-def _verified_claims(token):
-    # The gateway owns the code flow and nonce. Independently verify its ID
-    # token using the operator-pinned public keys, never a URL from the token.
+def verified_gateway_claims(token, *, access_audience=None):
+    # The gateway owns the code flow and nonce. Only the operator selects
+    # the expected token type, audience and public keys.
     issuer = os.environ["GATEWAY_OIDC_ISSUER"]
     client = os.environ["GATEWAY_OIDC_CLIENT"]
     subject = os.environ["GATEWAY_OIDC_SUBJECT"]
@@ -36,13 +36,13 @@ def _verified_claims(token):
         key=key.key,
         algorithms=["RS256"],
         issuer=issuer,
-        audience=client,
+        audience=access_audience or client,
         subject=subject,
         options={"require": ["exp", "iat", "sub", "iss", "aud"]},
     )
     if (
         claims.get("azp") != client
-        or claims.get("typ") != "ID"
+        or claims.get("typ") != ("Bearer" if access_audience else "ID")
         or claims.get("email_verified") is not True
         or not isinstance(claims.get("email"), str)
         or not claims["email"]
@@ -73,7 +73,7 @@ def gateway_login(request):
         scheme, token = request.headers.get("Authorization", "").split(" ", 1)
         if scheme != "Bearer":
             raise ValueError
-        claims = _verified_claims(token)
+        claims = verified_gateway_claims(token)
         # No signup, auto-link, role grant or password change. Both immutable
         # identifiers are pinned separately. Email is only an additional check.
         user = User.objects.get(

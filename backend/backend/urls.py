@@ -80,6 +80,7 @@ urlpatterns = [
     path("auth/me/", auth_me),
     path("auth/gateway/", gateway_login),
     path("auth/carbon/", carbon_rotations),
+    path("auth/carbon/connect/", carbon_rotations, {"enrollment": True}),
     path("auth/csrf/", csrf_token),
     path("auth/config/", auth_config),
     path("auth/sso/org/<str:config_id>/authorize/", OrgSSOAuthorizeView.as_view()),

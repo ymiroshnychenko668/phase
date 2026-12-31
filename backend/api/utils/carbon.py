@@ -12,12 +12,14 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.views.decorators.debug import sensitive_variables
 
 GRANT = re.compile(r"cvrot_[a-zA-Z0-9_-]{43}")
 PAT = re.compile(r"cvpat_[a-zA-Z0-9_-]{43}")
 KEY = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
 PATH = "/api/v1/phase-rotation"
+ENROLL = "/api/v1/phase-connect"
 
 
 class RotationError(Exception):
@@ -105,8 +107,9 @@ def _decode(action, data):
     return state, token
 
 
-def carbon_call(origin, grant, action, **fields):
-    if not origin or origin != carbon_origin() or not GRANT.fullmatch(grant):
+@sensitive_variables()
+def _request(origin, path, bearer, action, fields):
+    if not origin or origin != carbon_origin() or path not in (ENROLL, PATH):
         raise RotationError("configuration")
     target = urlsplit(origin)
     try:
@@ -120,14 +123,21 @@ def carbon_call(origin, grant, action, **fields):
             # No redirects, proxy environment, cookies or browser-supplied URLs.
             client.request(
                 "POST",
-                PATH,
+                path,
                 json.dumps({"action": action, **fields}),
                 {
-                    "Authorization": "Bearer " + grant,
+                    "Authorization": "Bearer " + bearer,
                     "Content-Type": "application/json",
                 },
             )
             response = client.getresponse()
+            if path == ENROLL:
+                if response.status == 401:
+                    raise RotationError("reauth_required")
+                if response.status == 403:
+                    raise RotationError("identity")
+                if response.status == 400:
+                    raise RotationError("invalid")
             if response.status in (401, 403):
                 raise RotationError("denied")
             if response.status == 409:
@@ -143,6 +153,49 @@ def carbon_call(origin, grant, action, **fields):
         data = json.loads(raw)
         if len(raw) > 8192 or not isinstance(data, dict):
             raise RotationError("invalid_reply")
+        if action == "companies":
+            companies = data["companies"]
+            if not isinstance(companies, list):
+                raise RotationError("invalid_reply")
+            result = []
+            seen = set()
+            for row in companies:
+                company_id, name = row["id"], row["name"]
+                if (
+                    not isinstance(company_id, str)
+                    or not 0 < len(company_id) <= 128
+                    or company_id in seen
+                    or not isinstance(name, str)
+                    or not name.strip()
+                    or len(name) > 255
+                    or not name.isprintable()
+                ):
+                    raise RotationError("invalid_reply")
+                seen.add(company_id)
+                result.append({"id": company_id, "name": name})
+            return result
+        if action == "authorize":
+            if not re.fullmatch("pgr-" + UUID, data["grantId"]):
+                raise RotationError("invalid_reply")
+            return data["grantId"], _timestamp(data["grantExpiresAt"])
         return _decode(action, data)
-    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
         raise RotationError("invalid_reply") from None
+
+
+def carbon_call(origin, grant, action, **fields):
+    if not GRANT.fullmatch(grant) or action not in (
+        "issue",
+        "status",
+        "retire",
+        "revoke",
+    ):
+        raise RotationError("configuration")
+    return _request(origin, PATH, grant, action, fields)
+
+
+@sensitive_variables()
+def enrollment_call(origin, token, action, **fields):
+    if action not in ("companies", "authorize") or not token:
+        raise RotationError("configuration")
+    return _request(origin, ENROLL, token, action, fields)
