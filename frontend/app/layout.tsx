@@ -64,7 +64,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
 
   return (
     // No class for the system theme: the dark: variant then follows the OS (tailwind.config.js)
-    <html lang="en" className={theme === 'system' ? undefined : theme}>
+    <html
+      lang="en"
+      className={theme === 'system' ? undefined : theme}
+      data-gateway-sso={process.env.ENABLE_GATEWAY_SSO === 'true' ? 'true' : undefined}
+    >
       <head>
         <link rel="icon" type="image/svg+xml" href={`/favicon.svg`} key="favicon" />
         <link

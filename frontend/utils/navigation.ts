@@ -39,11 +39,15 @@ export const ACCESS_PAGES: SectionPage[] = [
   { name: 'Network', link: 'network' },
 ]
 
-export const getIntegrationPages = (canReadLogStreams: boolean): SectionPage[] => [
+export const getIntegrationPages = (
+  canReadLogStreams: boolean,
+  canManageCarbon = false
+): SectionPage[] => [
   { name: 'Integrations', link: '' },
   { name: 'Syncs', link: 'syncs' },
   { name: 'Dynamic Secrets', link: 'dynamic-secrets' },
   { name: 'Rotating Secrets', link: 'rotating-secrets' },
+  ...(canManageCarbon ? [{ name: 'Carbon', link: 'carbon' }] : []),
   ...(canReadLogStreams ? [{ name: 'Log Streams', link: 'log-streams' }] : []),
 ]
 

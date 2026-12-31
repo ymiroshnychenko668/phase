@@ -23,6 +23,17 @@ describe('section pages', () => {
     ])
   })
 
+  it('offers Carbon separately from log stream access', () => {
+    expect(getIntegrationPages(false, true).map((page) => page.link)).toEqual([
+      '',
+      'syncs',
+      'dynamic-secrets',
+      'rotating-secrets',
+      'carbon',
+    ])
+    expect(getIntegrationPages(true, false).find((page) => page.link === 'carbon')).toBeUndefined()
+  })
+
   it('gives every access page a unique link', () => {
     const links = ACCESS_PAGES.map((page) => page.link)
     expect(new Set(links).size).toBe(links.length)

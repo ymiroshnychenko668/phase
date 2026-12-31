@@ -183,6 +183,12 @@ class Command(BaseCommand):
         self.bootstrap_resource_deletion_schedule()
         self.bootstrap_session_purge_schedule()
         self.bootstrap_log_partition_schedule()
+        try:
+            from api.tasks.carbon import init_carbon_rotations
+
+            init_carbon_rotations()
+        except Exception:
+            logger.exception("Failed to register Carbon PAT maintenance")
 
         processes = [
             multiprocessing.Process(

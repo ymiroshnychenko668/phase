@@ -57,7 +57,11 @@ if (typeof window !== 'undefined') {
 // such as the account-deleted notice, wins over the default.
 let signoutRedirect: string | null = null
 
-export const handleSignout = async (redirectTo = '/login') => {
+export const handleSignout = async (
+  redirectTo = typeof document !== 'undefined' && document.documentElement.dataset.gatewaySso === 'true'
+    ? '/sso/logout'
+    : '/login'
+) => {
   if (signoutRedirect === null || redirectTo !== '/login') signoutRedirect = redirectTo
   // Quiesce polls first — a poll tick racing the logout would 403.
   graphQlClient.stop()
@@ -211,7 +215,7 @@ const errorLink = onError(({ graphQLErrors, networkError, operation }) => {
     console.log(`[Network error]: ${networkError}`)
     const publicPaths = ['/login', '/signup', '/lockbox']
     const isPublicPage = publicPaths.some((p) => window.location.pathname.startsWith(p))
-    if (networkError.message.includes('403') && !isPublicPage) handleSignout()
+    if (networkError.message.includes('403') && !isPublicPage) handleSignout('/login')
   }
 })
 

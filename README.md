@@ -2,6 +2,8 @@
 
 Secrets management for teams and AI agents.
 
+This self-hosted fork supports [Carbon personal access token rotation](CARBON.md).
+
 ---
 
 <a href="https://docs.phase.dev">
